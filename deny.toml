@@ -1,0 +1,79 @@
+# Canonical cargo-deny policy (v2 format) from omnisolo-llc/agent-standards.
+# Run: cargo deny check
+# Docs: https://embarkstudios.github.io/cargo-deny/
+#
+# Repos needing custom advisory ignores, MPL-2.0 exceptions, or allow-git entries
+# may either maintain a full copy or wrap the canonical section in:
+#   # agent-standards:begin
+#   ...
+#   # agent-standards:end
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+# Add RUSTSEC IDs only with a justification comment, accountable owner, and expiry date.
+ignore = []
+
+[licenses]
+version = 2
+# Commercial-friendly permissive OSS licenses only.
+#
+# Explicitly NOT allowed (denied by omission; fails `cargo deny check licenses`):
+#   GPL-*, AGPL-*, LGPL-*        (copyleft / network copyleft)
+#   SSPL-*                       (Server Side Public License)
+#   BSL-1.1 / BUSL-*             (Business Source License, source-available)
+#   CC-BY-NC-*                   (non-commercial)
+#   Commons Clause riders and other non-OSI / source-available terms.
+#
+# Note: "MPL-2.0" is omitted from the strict baseline by default; repos whose
+# distribution policy explicitly permits weak file-level copyleft may add
+# "MPL-2.0" with maintainer approval.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# Per-crate license exceptions require maintainer review and an explicit reason comment.
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# PUBLIC repositories (and public open-core exports) MUST NEVER add PRIVATE git
+# repositories to allow-git.
+allow-git = []

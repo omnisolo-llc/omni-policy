@@ -1,0 +1,44 @@
+# Canonical gitleaks configuration from omnisolo-llc/agent-standards.
+# Run: gitleaks detect --source . --config .gitleaks.toml
+#
+# Convention for repo-local test fixtures:
+#   - Use RFC 2606 domains (example.com, example.net, example.org) and obvious
+#     placeholder tokens (REPLACE_WITH_*, <YOUR_*>).
+#   - Any repo-specific synthetic canary allowlist MUST narrow to BOTH exact file
+#     path AND exact full secret value using `condition = "AND"` under
+#     `[[rules.allowlists]]` so real secrets elsewhere in the file still trigger.
+
+title = "Canonical gitleaks secret-scanning configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "compose-fallback-secret-default"
+description = "Hardcoded non-empty secret fallback default in shell/Compose ${VAR:-...}"
+regex = '''(?i)\$\{[A-Z0-9_]*_(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|PRIVATE_KEY|KEY|TOKEN|PASSPHRASE|PEPPERS):-([^}$?][^}]*)\}'''
+keywords = [":-"]
+
+[[rules]]
+id = "bcrypt-password-hash"
+description = "Committed bcrypt password hash"
+regex = '''\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}'''
+keywords = ["$2a$", "$2b$", "$2y$"]
+
+[[rules]]
+id = "openvpn-static-key"
+description = "OpenVPN static key material"
+regex = '''-----BEGIN OpenVPN Static key V1-----'''
+keywords = ["OpenVPN Static key"]
+
+[allowlist]
+description = "Allowlist config file itself and explicit placeholder tokens only"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^templates/gitleaks\.toml$''',
+]
+regexes = [
+  '''REPLACE_WITH_[A-Z0-9_]+''',
+  '''<YOUR_[A-Z0-9_]+>''',
+  '''\$apr1\$unused\$invalid''',
+]
