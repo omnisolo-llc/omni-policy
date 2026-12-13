@@ -143,24 +143,27 @@ impl AgentWorkspace {
     }
 
     /// Deterministically checks if `candidate_path` traverses (`..`), contains NUL, or matches
-    /// any configured denied path exact/prefix entry.
+    /// any configured denied path exact/prefix entry after lexical normalization (collapsing
+    /// backslashes, duplicate slashes, and `.` segments).
     #[must_use]
     pub fn is_path_denied(&self, candidate_path: &str) -> bool {
-        if candidate_path.contains('\0') {
+        let Some(normalized) = normalize_lexical_path(candidate_path) else {
             return true;
-        }
-        let normalized = candidate_path.replace('\\', "/");
-        if normalized.split('/').any(|seg| seg == "..") {
-            return true;
-        }
+        };
         for denied in &self.denied_paths {
-            let d = denied.replace('\\', "/");
-            let d_trimmed = d.trim_end_matches('/');
-            if normalized == d_trimmed
-                || normalized == d
-                || (!d_trimmed.is_empty()
-                    && normalized.starts_with(d_trimmed)
-                    && normalized.as_bytes().get(d_trimmed.len()) == Some(&b'/'))
+            let Some(d_norm) = normalize_lexical_path(denied) else {
+                continue;
+            };
+            if d_norm == "/" {
+                if normalized.starts_with('/') {
+                    return true;
+                }
+                continue;
+            }
+            if normalized == d_norm
+                || (!d_norm.is_empty()
+                    && normalized.starts_with(&d_norm)
+                    && normalized.as_bytes().get(d_norm.len()) == Some(&b'/'))
             {
                 return true;
             }
@@ -356,4 +359,33 @@ impl AgentSecret {
 pub struct AgentActionContext {
     pub requires_approval: bool,
     pub human_approved: bool,
+}
+
+/// Lexically normalizes a slash/backslash path by collapsing repeated `/` and `.` segments.
+/// Returns `None` if the path contains a NUL byte or any `..` traversal segment.
+fn normalize_lexical_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let slash = raw.replace('\\', "/");
+    let is_abs = slash.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in slash.split('/') {
+        if seg == ".." {
+            return None;
+        }
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if is_abs {
+        if parts.is_empty() {
+            Some("/".to_owned())
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        }
+    } else {
+        Some(parts.join("/"))
+    }
 }

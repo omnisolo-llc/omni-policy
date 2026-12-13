@@ -63,3 +63,12 @@ required-features = ["trading"]
 name = "billing_pack"
 path = "tests/billing_pack.rs"
 required-features = ["billing"]
+
+[[test]]
+name = "oss_cuj_matrix"
+path = "tests/oss_cuj_matrix.rs"
+
+[[test]]
+name = "pack_security_cuj"
+path = "tests/pack_security_cuj.rs"
+required-features = ["all-packs"]
