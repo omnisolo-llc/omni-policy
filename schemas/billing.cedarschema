@@ -1,0 +1,73 @@
+namespace Billing {
+    entity App = {
+        id: String,
+        app_id: String,
+    };
+
+    entity Subject in [App] = {
+        id: String,
+        app_id: String,
+        abuse_hold: Bool,
+        is_trial: Bool,
+        entitlement_revoked: Bool,
+    };
+
+    entity Product in [App] = {
+        id: String,
+        app_id: String,
+        allowed_during_trial: Bool,
+        entitlement_revoked: Bool,
+    };
+
+    entity QuotaPool in [App] = {
+        id: String,
+        app_id: String,
+        allowed_during_trial: Bool,
+        remaining_units: Long,
+    };
+
+    entity PromoCode in [App] = {
+        id: String,
+        app_id: String,
+        allowed_during_trial: Bool,
+        active: Bool,
+    };
+
+    action "Purchase" appliesTo {
+        principal: [Subject],
+        resource: [Product],
+        context: {
+            quantity?: Long,
+        },
+    };
+
+    action "RedeemQuota" appliesTo {
+        principal: [Subject],
+        resource: [QuotaPool],
+        context: {
+            units: Long,
+        },
+    };
+
+    action "RedeemPromo" appliesTo {
+        principal: [Subject],
+        resource: [PromoCode],
+        context: {},
+    };
+
+    action "RequestRefund" appliesTo {
+        principal: [Subject],
+        resource: [Product],
+        context: {
+            order_id?: String,
+        },
+    };
+
+    action "AccessEntitlement" appliesTo {
+        principal: [Subject],
+        resource: [Product, QuotaPool],
+        context: {
+            entitlement_revoked?: Bool,
+        },
+    };
+}

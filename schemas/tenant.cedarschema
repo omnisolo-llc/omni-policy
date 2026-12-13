@@ -1,0 +1,38 @@
+namespace Tenant {
+    entity App = {
+        id: String,
+    };
+
+    entity Org in [App] = {
+        id: String,
+        app_id: String,
+    };
+
+    entity Role;
+
+    entity Principal in [Role, Org, App] = {
+        id: String,
+        app_id: String,
+        org_id?: String,
+        roles: Set<String>,
+        scopes: Set<String>,
+    };
+
+    entity Resource in [Org, App] = {
+        id: String,
+        app_id: String,
+        org_id?: String,
+        owner_id?: String,
+        resource_type?: String,
+    };
+
+    action "Read", "Write", "Delete", "Admin" appliesTo {
+        principal: [Principal],
+        resource: [Resource],
+        context: {
+            mfa_verified?: Bool,
+            source_ip?: String,
+            request_id?: String,
+        },
+    };
+}
