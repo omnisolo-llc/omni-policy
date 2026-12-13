@@ -1,0 +1,101 @@
+namespace Trading {
+    entity Account = {
+        id: String,
+        tenant_id: String,
+        account_id: String,
+        is_live: Bool,
+        live_execution_enabled: Bool,
+        paper_only: Bool,
+        max_order_notional_cents: Long,
+        max_order_quantity: Long,
+        max_position_quantity: Long,
+        human_approval_notional_cents: Long,
+        has_allowlist: Bool,
+        allowed_symbols: Set<String>,
+        denied_symbols: Set<String>,
+    };
+
+    entity Strategy in [Account] = {
+        id: String,
+        account_id: String,
+        max_order_notional_cents: Long,
+        max_order_quantity: Long,
+        paper_only: Bool,
+        live_execution_enabled: Bool,
+    };
+
+    entity Broker in [Account] = {
+        id: String,
+        account_id: String,
+        is_live: Bool,
+        live_execution_enabled: Bool,
+    };
+
+    entity Symbol = {
+        id: String,
+        ticker: String,
+        blocked: Bool,
+    };
+
+    entity Agent in [Account] = {
+        id: String,
+        tenant_id: String,
+        account_id: String,
+        live_allowed: Bool,
+        can_modify_risk: Bool,
+    };
+
+    entity Order in [Account, Strategy, Broker, Symbol] = {
+        id: String,
+        account_id: String,
+        strategy_id: String,
+        broker_id: String,
+        symbol: String,
+        is_live: Bool,
+        notional_cents: Long,
+        quantity: Long,
+        projected_position: Long,
+        account: Account,
+        strategy: Strategy,
+        broker: Broker,
+        symbol_entity: Symbol,
+    };
+
+    action "SubmitOrder" appliesTo {
+        principal: [Agent],
+        resource: [Order],
+        context: {
+            human_approved?: Bool,
+        },
+    };
+
+    action "CancelOrder" appliesTo {
+        principal: [Agent],
+        resource: [Order],
+        context: {
+            human_approved?: Bool,
+        },
+    };
+
+    action "ReadPositions" appliesTo {
+        principal: [Agent],
+        resource: [Account],
+        context: {},
+    };
+
+    action "LiveExecution" appliesTo {
+        principal: [Agent],
+        resource: [Account, Broker, Strategy, Order],
+        context: {
+            human_approved?: Bool,
+        },
+    };
+
+    action "ModifyRiskLimit" appliesTo {
+        principal: [Agent],
+        resource: [Account, Strategy],
+        context: {
+            human_approved?: Bool,
+        },
+    };
+}

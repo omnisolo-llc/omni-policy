@@ -1,0 +1,65 @@
+[package]
+name = "omni-policy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Non-overridable AWS Cedar authorization engine with hot-reload, shadow evaluation, bounded limits, and typed domain packs."
+repository = "https://github.com/omnisolo-llc/omni-policy"
+readme = "README.md"
+keywords = ["cedar", "authorization", "policy", "security", "rbac"]
+categories = ["authentication", "config"]
+
+[features]
+default = ["native"]
+native = ["dep:arc-swap"]
+tenant = []
+agent = []
+trading = []
+billing = []
+all-packs = ["tenant", "agent", "trading", "billing"]
+
+[dependencies]
+arc-swap = { version = "1", optional = true }
+cedar-policy = "4.15"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[[test]]
+name = "core_engine"
+path = "tests/core_engine.rs"
+
+[[test]]
+name = "tenant_pack"
+path = "tests/tenant_pack.rs"
+required-features = ["tenant"]
+
+[[test]]
+name = "agent_pack"
+path = "tests/agent_pack.rs"
+required-features = ["agent"]
+
+[[test]]
+name = "trading_pack"
+path = "tests/trading_pack.rs"
+required-features = ["trading"]
+
+[[test]]
+name = "billing_pack"
+path = "tests/billing_pack.rs"
+required-features = ["billing"]
