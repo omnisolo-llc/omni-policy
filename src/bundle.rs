@@ -171,6 +171,12 @@ impl CompiledBundle {
             PolicySet::from_str_with_depth_limit(custom_policies, POLICY_PARSE_DEPTH_LIMIT)
                 .map_err(|err| PolicyError::PolicyParse(err.to_string()))?;
 
+        if custom_set.templates().next().is_some() {
+            return Err(PolicyError::PolicyParse(
+                "policy templates are not supported; supply concrete policies".to_owned(),
+            ));
+        }
+
         let custom_count = custom_set.policies().count();
         let total_count = baseline_forbids.len().saturating_add(custom_count);
         limits.check_policy_count(total_count)?;
