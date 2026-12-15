@@ -7,102 +7,28 @@
 //! and Cedar authorization delegate directly to `omni_policy` with zero duplicated logic.
 //! Every exported evaluation function enforces a strict 4 MiB input cap, fails closed to
 //! `DecisionEffect::Deny` on malformed input or runtime errors, never echoes raw JSON/secret
-//! input in parse errors, and never panics.
+//! input in parse or runtime errors, and never panics.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+mod codec;
 
-use omni_policy::{
-    ActionSpec, AttrValue, BaselinePolicy, DecisionEffect, EntitySpec, EvaluationLimits,
-    PolicyBundle, PolicyDecision, PolicyEngine, PolicyError, PolicyRequest, ShadowDiff,
+use codec::{
+    build_policy_request, check_input_bytes, fail_closed_decision, parse_bundle_input,
+    sanitize_decision, sanitize_policy_error, sanitize_shadow_diff, WasmRequestInput,
+    ERR_BATCH_TOO_LARGE, ERR_ENGINE_INIT_FAILED, ERR_INPUT_TOO_LARGE, ERR_INVALID_BATCH_JSON,
+    ERR_INVALID_BUNDLE_JSON, ERR_INVALID_REQUEST_JSON,
 };
-use serde::{Deserialize, Serialize};
+use omni_policy::{PolicyDecision, PolicyEngine, PolicyError, ShadowDiff};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_REQUESTS: usize = 1_000;
-const MAX_JSON_DEPTH: usize = 32;
 
-const ERR_INPUT_TOO_LARGE: &str = "input exceeds 4 MiB byte limit";
-const ERR_INVALID_BUNDLE_JSON: &str = "invalid bundle JSON";
-const ERR_INVALID_REQUEST_JSON: &str = "invalid request JSON";
-const ERR_INVALID_BATCH_JSON: &str = "invalid requests array JSON";
-const ERR_BATCH_TOO_LARGE: &str = "batch request count exceeds maximum of 1000";
-const ERR_NON_INT_NUMBER: &str = "Cedar numeric attributes must be signed 64-bit integers";
-const ERR_NULL_ATTR: &str = "Cedar attributes do not support null values";
-const ERR_ENGINE_INIT_FAILED: &str = "failed to compile Cedar policy bundle";
-
-#[derive(Debug, Deserialize)]
-struct WasmBundleInput {
-    #[serde(default)]
-    baseline_forbids: Vec<BaselinePolicy>,
-    #[serde(default)]
-    custom_policies: String,
-    #[serde(default)]
-    schema_src: Option<String>,
-    #[serde(default)]
-    limits: Option<EvaluationLimits>,
-    #[serde(default = "default_true")]
-    fail_closed_on_eval_errors: bool,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum WasmParentInput {
-    Tuple(String, String),
-    Object {
-        #[serde(rename = "type", alias = "entity_type")]
-        entity_type: String,
-        id: String,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct WasmEntityInput {
-    #[serde(rename = "type", alias = "entity_type")]
-    entity_type: String,
-    id: String,
-    #[serde(default)]
-    parents: Vec<WasmParentInput>,
-    #[serde(default)]
-    attrs: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum WasmActionInput {
-    Simple(String),
-    Typed {
-        #[serde(
-            rename = "type",
-            alias = "action_type",
-            default = "default_action_type"
-        )]
-        action_type: String,
-        #[serde(alias = "id")]
-        name: String,
-    },
-}
-
-fn default_action_type() -> String {
-    "Action".to_owned()
-}
-
-#[derive(Debug, Deserialize)]
-struct WasmRequestInput {
-    principal: WasmEntityInput,
-    action: WasmActionInput,
-    resource: WasmEntityInput,
-    #[serde(default)]
-    extra_entities: Vec<WasmEntityInput>,
-    #[serde(default)]
-    context: BTreeMap<String, serde_json::Value>,
-}
+const FALLBACK_DENY_JSON: &str = r#"{"effect":"deny","require_approval":false,"approval_reasons":[],"matched_forbids":[],"matched_permits":[],"bundle_hash":"","evaluation_us":0,"errors":["serialization error"]}"#;
+const FALLBACK_OBJECT_ERROR_JSON: &str = r#"{"ok":false,"error":"serialization error"}"#;
+const FALLBACK_BATCH_ERROR_JSON: &str =
+    r#"{"ok":false,"decisions":[],"error":"serialization error"}"#;
 
 #[derive(Debug, Serialize)]
 struct ValidationResponse {
@@ -143,136 +69,8 @@ struct ReloadResponse {
     error: Option<String>,
 }
 
-fn check_input_bytes(input: &str) -> Result<(), PolicyError> {
-    if input.len() > MAX_INPUT_BYTES {
-        return Err(PolicyError::LimitExceeded {
-            limit: "max_wasm_input_bytes",
-            actual: input.len(),
-            max: MAX_INPUT_BYTES,
-        });
-    }
-    Ok(())
-}
-
-fn fail_closed_decision(bundle_hash: String, message: String) -> PolicyDecision {
-    PolicyDecision {
-        effect: DecisionEffect::Deny,
-        require_approval: false,
-        approval_reasons: Vec::new(),
-        matched_forbids: Vec::new(),
-        matched_permits: Vec::new(),
-        bundle_hash,
-        evaluation_us: 0,
-        errors: vec![message],
-    }
-}
-
-fn serialize_json_or_deny<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| {
-        r#"{"effect":"deny","require_approval":false,"approval_reasons":[],"matched_forbids":[],"matched_permits":[],"bundle_hash":"","evaluation_us":0,"errors":["serialization error"]}"#.to_owned()
-    })
-}
-
-fn json_to_attr_value(value: serde_json::Value, depth: usize) -> Result<AttrValue, PolicyError> {
-    if depth > MAX_JSON_DEPTH {
-        return Err(PolicyError::LimitExceeded {
-            limit: "max_context_depth",
-            actual: depth,
-            max: MAX_JSON_DEPTH,
-        });
-    }
-
-    if let serde_json::Value::Object(ref map) = value {
-        if map.len() == 2 && map.contains_key("type") && map.contains_key("value") {
-            if let Ok(tagged) = serde_json::from_value::<AttrValue>(value.clone()) {
-                return Ok(tagged);
-            }
-        }
-    }
-
-    match value {
-        serde_json::Value::Bool(b) => Ok(AttrValue::Bool(b)),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(AttrValue::Long(i))
-            } else {
-                Err(PolicyError::EvaluationSetup(ERR_NON_INT_NUMBER.to_owned()))
-            }
-        }
-        serde_json::Value::String(s) => Ok(AttrValue::String(s)),
-        serde_json::Value::Array(items) => {
-            let mut converted = Vec::with_capacity(items.len());
-            for item in items {
-                converted.push(json_to_attr_value(item, depth.saturating_add(1))?);
-            }
-            Ok(AttrValue::Set(converted))
-        }
-        serde_json::Value::Object(map) => {
-            let mut record = BTreeMap::new();
-            for (k, v) in map {
-                record.insert(k, json_to_attr_value(v, depth.saturating_add(1))?);
-            }
-            Ok(AttrValue::Record(record))
-        }
-        serde_json::Value::Null => Err(PolicyError::EvaluationSetup(ERR_NULL_ATTR.to_owned())),
-    }
-}
-
-fn build_entity_spec(input: WasmEntityInput) -> Result<EntitySpec, PolicyError> {
-    let mut entity = EntitySpec::new(input.entity_type, input.id)?;
-    for parent in input.parents {
-        let (ptype, pid) = match parent {
-            WasmParentInput::Tuple(t, id) => (t, id),
-            WasmParentInput::Object { entity_type, id } => (entity_type, id),
-        };
-        entity = entity.with_parent(ptype, pid)?;
-    }
-    for (k, v) in input.attrs {
-        let attr = json_to_attr_value(v, 1)?;
-        entity = entity.with_attr(k, attr)?;
-    }
-    Ok(entity)
-}
-
-fn build_action_spec(input: WasmActionInput) -> Result<ActionSpec, PolicyError> {
-    match input {
-        WasmActionInput::Simple(name) => ActionSpec::new(name),
-        WasmActionInput::Typed { action_type, name } => ActionSpec::with_type(action_type, name),
-    }
-}
-
-fn build_policy_request(input: WasmRequestInput) -> Result<PolicyRequest, PolicyError> {
-    let principal = build_entity_spec(input.principal)?;
-    let action = build_action_spec(input.action)?;
-    let resource = build_entity_spec(input.resource)?;
-    let mut req = PolicyRequest::new(principal, action, resource);
-    for extra in input.extra_entities {
-        req = req.with_entity(build_entity_spec(extra)?);
-    }
-    for (k, v) in input.context {
-        let attr = json_to_attr_value(v, 1)?;
-        req = req.with_context(k, attr)?;
-    }
-    Ok(req)
-}
-
-fn parse_bundle_input(bundle_json: &str) -> Result<PolicyBundle, PolicyError> {
-    check_input_bytes(bundle_json)?;
-    let input: WasmBundleInput = serde_json::from_str(bundle_json)
-        .map_err(|_| PolicyError::PolicyParse(ERR_INVALID_BUNDLE_JSON.to_owned()))?;
-
-    let mut bundle = PolicyBundle::new(input.custom_policies)
-        .with_fail_closed_on_eval_errors(input.fail_closed_on_eval_errors);
-    for baseline in input.baseline_forbids {
-        bundle = bundle.with_baseline_forbid(baseline.id, baseline.source)?;
-    }
-    if let Some(schema) = input.schema_src {
-        bundle = bundle.with_schema(schema);
-    }
-    if let Some(limits) = input.limits {
-        bundle = bundle.with_limits(limits);
-    }
-    Ok(bundle)
+fn serialize_json_with_fallback<T: Serialize>(value: &T, fallback_json: &'static str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| fallback_json.to_owned())
 }
 
 fn evaluate_engine_request(engine: &PolicyEngine, request_json: &str) -> PolicyDecision {
@@ -286,11 +84,11 @@ fn evaluate_engine_request(engine: &PolicyEngine, request_json: &str) -> PolicyD
     };
     let req = match build_policy_request(parsed) {
         Ok(r) => r,
-        Err(err) => return fail_closed_decision(bundle_hash, err.to_string()),
+        Err(err) => return fail_closed_decision(bundle_hash, sanitize_policy_error(&err)),
     };
     match engine.evaluate(&req) {
-        Ok(decision) => decision,
-        Err(err) => fail_closed_decision(bundle_hash, err.to_string()),
+        Ok(decision) => sanitize_decision(decision),
+        Err(err) => fail_closed_decision(bundle_hash, sanitize_policy_error(&err)),
     }
 }
 
@@ -329,10 +127,12 @@ fn evaluate_engine_batch(engine: &PolicyEngine, requests_json: &str) -> BatchRes
         let decision = match serde_json::from_value::<WasmRequestInput>(raw) {
             Ok(parsed) => match build_policy_request(parsed) {
                 Ok(req) => match engine.evaluate(&req) {
-                    Ok(d) => d,
-                    Err(err) => fail_closed_decision(bundle_hash.clone(), err.to_string()),
+                    Ok(d) => sanitize_decision(d),
+                    Err(err) => {
+                        fail_closed_decision(bundle_hash.clone(), sanitize_policy_error(&err))
+                    }
                 },
-                Err(err) => fail_closed_decision(bundle_hash.clone(), err.to_string()),
+                Err(err) => fail_closed_decision(bundle_hash.clone(), sanitize_policy_error(&err)),
             },
             Err(_) => {
                 fail_closed_decision(bundle_hash.clone(), ERR_INVALID_REQUEST_JSON.to_owned())
@@ -364,22 +164,28 @@ pub fn validate_policies(bundle_json: &str) -> String {
             ok: false,
             bundle_hash: None,
             policy_count: None,
-            error: Some(err.to_string()),
+            error: Some(sanitize_policy_error(&err)),
         },
     };
-    serialize_json_or_deny(&response)
+    serialize_json_with_fallback(&response, FALLBACK_OBJECT_ERROR_JSON)
 }
 
 /// Evaluates a single authorization request against a policy bundle.
-/// Always fails closed to `Deny` with diagnostic `errors` on malformed input or compile/eval errors.
+/// Always fails closed to `Deny` with static non-echoing `errors` on malformed input or compile/eval errors.
 #[wasm_bindgen(js_name = evaluate)]
 #[must_use]
 pub fn evaluate(bundle_json: &str, request_json: &str) -> String {
+    if check_input_bytes(request_json).is_err() {
+        return serialize_json_with_fallback(
+            &fail_closed_decision(String::new(), ERR_INPUT_TOO_LARGE.to_owned()),
+            FALLBACK_DENY_JSON,
+        );
+    }
     let decision = match parse_bundle_input(bundle_json).and_then(PolicyEngine::new) {
         Ok(engine) => evaluate_engine_request(&engine, request_json),
-        Err(err) => fail_closed_decision(String::new(), err.to_string()),
+        Err(err) => fail_closed_decision(String::new(), sanitize_policy_error(&err)),
     };
-    serialize_json_or_deny(&decision)
+    serialize_json_with_fallback(&decision, FALLBACK_DENY_JSON)
 }
 
 /// Alias for [`evaluate`] matching standard Cedar `isAuthorized` naming.
@@ -394,32 +200,26 @@ pub fn is_authorized(bundle_json: &str, request_json: &str) -> String {
 #[must_use]
 pub fn evaluate_batch(bundle_json: &str, requests_json: &str) -> String {
     if check_input_bytes(requests_json).is_err() {
-        return serialize_json_or_deny(&BatchResponse {
-            ok: false,
-            bundle_hash: None,
-            decisions: Vec::new(),
-            error: Some(ERR_INPUT_TOO_LARGE.to_owned()),
-        });
+        return serialize_json_with_fallback(
+            &BatchResponse {
+                ok: false,
+                bundle_hash: None,
+                decisions: Vec::new(),
+                error: Some(ERR_INPUT_TOO_LARGE.to_owned()),
+            },
+            FALLBACK_BATCH_ERROR_JSON,
+        );
     }
     let response = match parse_bundle_input(bundle_json).and_then(PolicyEngine::new) {
         Ok(engine) => evaluate_engine_batch(&engine, requests_json),
-        Err(err) => {
-            let err_msg = err.to_string();
-            let count = serde_json::from_str::<Vec<serde_json::Value>>(requests_json)
-                .map(|v| v.len().min(MAX_BATCH_REQUESTS))
-                .unwrap_or(0);
-            let decisions = (0..count)
-                .map(|_| fail_closed_decision(String::new(), err_msg.clone()))
-                .collect();
-            BatchResponse {
-                ok: false,
-                bundle_hash: None,
-                decisions,
-                error: Some(err_msg),
-            }
-        }
+        Err(err) => BatchResponse {
+            ok: false,
+            bundle_hash: None,
+            decisions: Vec::new(),
+            error: Some(sanitize_policy_error(&err)),
+        },
     };
-    serialize_json_or_deny(&response)
+    serialize_json_with_fallback(&response, FALLBACK_BATCH_ERROR_JSON)
 }
 
 /// Evaluates a request against both the active bundle and candidate `shadow_custom_policies`.
@@ -438,7 +238,9 @@ pub fn evaluate_with_shadow(
         let parsed: WasmRequestInput = serde_json::from_str(request_json)
             .map_err(|_| PolicyError::EvaluationSetup(ERR_INVALID_REQUEST_JSON.to_owned()))?;
         let req = build_policy_request(parsed)?;
-        engine.evaluate_with_shadow(&req, &shadow)
+        engine
+            .evaluate_with_shadow(&req, &shadow)
+            .map(sanitize_shadow_diff)
     })();
 
     let out = match response {
@@ -450,10 +252,10 @@ pub fn evaluate_with_shadow(
         Err(err) => ShadowResponse {
             ok: false,
             diff: None,
-            error: Some(err.to_string()),
+            error: Some(sanitize_policy_error(&err)),
         },
     };
-    serialize_json_or_deny(&out)
+    serialize_json_with_fallback(&out, FALLBACK_OBJECT_ERROR_JSON)
 }
 
 /// Reusable compiled Cedar [`PolicyEngine`] held in WASM linear memory for repeated low-latency
@@ -504,10 +306,10 @@ impl WasmPolicyEngine {
             Err(err) => ReloadResponse {
                 ok: false,
                 bundle_hash: None,
-                error: Some(err.to_string()),
+                error: Some(sanitize_policy_error(&err)),
             },
         };
-        serialize_json_or_deny(&res)
+        serialize_json_with_fallback(&res, FALLBACK_OBJECT_ERROR_JSON)
     }
 
     /// Evaluates a single request against the compiled engine (fail-closed `Deny` on error).
@@ -515,7 +317,7 @@ impl WasmPolicyEngine {
     #[must_use]
     pub fn evaluate(&self, request_json: &str) -> String {
         let decision = evaluate_engine_request(&self.inner, request_json);
-        serialize_json_or_deny(&decision)
+        serialize_json_with_fallback(&decision, FALLBACK_DENY_JSON)
     }
 
     /// Evaluates a batch of up to 1,000 requests against the compiled engine.
@@ -523,7 +325,7 @@ impl WasmPolicyEngine {
     #[must_use]
     pub fn evaluate_batch(&self, requests_json: &str) -> String {
         let response = evaluate_engine_batch(&self.inner, requests_json);
-        serialize_json_or_deny(&response)
+        serialize_json_with_fallback(&response, FALLBACK_BATCH_ERROR_JSON)
     }
 
     /// Dry-run shadow evaluation comparing active bundle vs `shadow_custom_policies`.
@@ -537,7 +339,9 @@ impl WasmPolicyEngine {
             let parsed: WasmRequestInput = serde_json::from_str(request_json)
                 .map_err(|_| PolicyError::EvaluationSetup(ERR_INVALID_REQUEST_JSON.to_owned()))?;
             let req = build_policy_request(parsed)?;
-            self.inner.evaluate_with_shadow(&req, &shadow)
+            self.inner
+                .evaluate_with_shadow(&req, &shadow)
+                .map(sanitize_shadow_diff)
         })();
         let out = match res {
             Ok(diff) => ShadowResponse {
@@ -548,16 +352,18 @@ impl WasmPolicyEngine {
             Err(err) => ShadowResponse {
                 ok: false,
                 diff: None,
-                error: Some(err.to_string()),
+                error: Some(sanitize_policy_error(&err)),
             },
         };
-        serialize_json_or_deny(&out)
+        serialize_json_with_fallback(&out, FALLBACK_OBJECT_ERROR_JSON)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codec::MAX_INPUT_BYTES;
+    use omni_policy::DecisionEffect;
 
     #[test]
     fn wasm_evaluate_matches_canonical_allow_and_baseline_forbid() {
@@ -604,9 +410,69 @@ mod tests {
         assert!(!dec.errors.is_empty());
         assert!(dec.errors.iter().all(|e| !e.contains(secret_marker)));
 
+        let bad_cedar_bundle = serde_json::json!({
+            "custom_policies": format!("permit(principal == User::\"{secret_marker}\", action,")
+        })
+        .to_string();
+        assert!(!validate_policies(&bad_cedar_bundle).contains(secret_marker));
+        assert!(!evaluate(&bad_cedar_bundle, "{}").contains(secret_marker));
+
+        let req_missing_attr = serde_json::json!({
+            "principal": { "type": "User", "id": secret_marker },
+            "action": "read",
+            "resource": { "type": "Document", "id": "doc1" }
+        })
+        .to_string();
+        let bundle_missing_attr = serde_json::json!({
+            "custom_policies": "permit(principal, action, resource) when { principal.secret_attr == \"ok\" };"
+        })
+        .to_string();
+        let runtime_out = evaluate(&bundle_missing_attr, &req_missing_attr);
+        assert!(!runtime_out.contains(secret_marker));
+        assert!(!runtime_out.contains("secret_attr"));
+
+        let batch_reqs =
+            serde_json::to_string(&vec![serde_json::json!({}); 100]).unwrap_or_default();
+        let batch_err_json = evaluate_batch(&bad_cedar_bundle, &batch_reqs);
+        assert!(!batch_err_json.contains(secret_marker));
+        let batch_err: serde_json::Value =
+            serde_json::from_str(&batch_err_json).unwrap_or(serde_json::Value::Null);
+        assert_eq!(batch_err["ok"], false);
+        assert_eq!(batch_err["decisions"].as_array().map(Vec::len), Some(0));
+
         let oversized = "a".repeat(MAX_INPUT_BYTES + 1);
         let over_dec: PolicyDecision = serde_json::from_str(&evaluate(&oversized, "{}"))
             .unwrap_or_else(|_| fail_closed_decision(String::new(), "parse failed".to_owned()));
         assert_eq!(over_dec.effect, DecisionEffect::Deny);
+    }
+
+    #[test]
+    fn tagged_attr_value_respects_max_json_depth_and_limits_clamping() {
+        let mut nested = serde_json::json!({ "type": "string", "value": "leaf" });
+        for _ in 0..45 {
+            nested = serde_json::json!({ "type": "record", "value": { "child": nested } });
+        }
+        let bundle = serde_json::json!({
+            "custom_policies": "permit(principal, action, resource);",
+            "limits": {
+                "max_policy_bytes": 65536,
+                "max_policy_count": 64,
+                "max_entities": 64,
+                "max_context_attrs": 64,
+                "max_context_depth": 500
+            }
+        })
+        .to_string();
+        let req = serde_json::json!({
+            "principal": { "type": "User", "id": "alice" },
+            "action": "read",
+            "resource": { "type": "Document", "id": "doc1" },
+            "context": { "deep": nested }
+        })
+        .to_string();
+        let dec: PolicyDecision = serde_json::from_str(&evaluate(&bundle, &req))
+            .unwrap_or_else(|_| fail_closed_decision(String::new(), "parse failed".to_owned()));
+        assert_eq!(dec.effect, DecisionEffect::Deny);
+        assert!(dec.errors.iter().any(|e| e.contains("max_context_depth")));
     }
 }

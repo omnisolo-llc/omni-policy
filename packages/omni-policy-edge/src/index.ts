@@ -121,6 +121,12 @@ function serializeBoundedInput(value: unknown, label: string, expectArray = fals
     }
     serialized = JSON.stringify(value);
   }
+  if (typeof serialized !== 'string') {
+    throw new TypeError(`${label} must serialize to a JSON string`);
+  }
+  if (serialized.length > MAX_WASM_INPUT_BYTES) {
+    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
+  }
   if (UTF8_ENCODER.encode(serialized).byteLength > MAX_WASM_INPUT_BYTES) {
     throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
   }
@@ -130,6 +136,9 @@ function serializeBoundedInput(value: unknown, label: string, expectArray = fals
 function assertBoundedString(value: unknown, label: string): string {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a string`);
+  }
+  if (value.length > MAX_WASM_INPUT_BYTES) {
+    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
   }
   if (UTF8_ENCODER.encode(value).byteLength > MAX_WASM_INPUT_BYTES) {
     throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -264,4 +265,122 @@ test('evaluateBatch, evaluateWithShadow, and stateful EdgePolicyEngine hot-reloa
   } finally {
     engine.free();
   }
+});
+
+test('r2 security regressions: clean .wasm binary, non-echoing errors, tagged depth cap, batch/numeric bounds', async () => {
+  await initPolicyWasm();
+
+  // 1. Committed WASM binary contains zero local workstation paths
+  const wasmBytes = readFileSync(path.join(PKG_DIR, 'pkg', 'web', 'omni_policy_wasm_bg.wasm'));
+  const wasmText = Buffer.from(wasmBytes).toString('latin1');
+  const homeDir = os.homedir();
+  const username = os.userInfo().username;
+  const forbiddenPrefixes = [
+    ['', 'home', ''].join('/'),
+    ['', 'Users', ''].join('/'),
+    ['', 'mnt', ''].join('/'),
+    REPO_ROOT,
+    homeDir,
+    ...(username && username.length >= 2 ? [`/${username}/`] : []),
+  ];
+  for (const prefix of forbiddenPrefixes) {
+    assert.equal(
+      wasmText.includes(prefix),
+      false,
+      `WASM binary leaked local path prefix`,
+    );
+  }
+
+  // 2. Non-echoing errors across all exports + no 1000x batch cloning
+  const canary = 'CANARY_SECRET_XYZ_9911';
+  const badCedarBundle = {
+    custom_policies: `permit(principal == User::"${canary}", action,`,
+  };
+  const validReq = {
+    principal: { type: 'User', id: 'u1' },
+    action: 'read',
+    resource: { type: 'Doc', id: 'd1' },
+  };
+  assert.equal(JSON.stringify(validatePolicies(badCedarBundle)).includes(canary), false);
+  assert.equal(JSON.stringify(evaluate(badCedarBundle, validReq)).includes(canary), false);
+  assert.equal(
+    JSON.stringify(evaluateWithShadow({ custom_policies: 'permit(principal, action, resource);' }, badCedarBundle.custom_policies, validReq)).includes(canary),
+    false,
+  );
+
+  const batchErr = evaluateBatch(badCedarBundle, new Array(100).fill(validReq));
+  assert.equal(batchErr.ok, false);
+  assert.equal(batchErr.decisions.length, 0);
+  assert.equal(JSON.stringify(batchErr).includes(canary), false);
+
+  const runtimeEval = evaluate(
+    { custom_policies: `permit(principal, action, resource) when { principal.${canary} == "ok" };` },
+    {
+      principal: { type: 'User', id: `user_${canary}` },
+      action: 'read',
+      resource: { type: 'Doc', id: 'd1' },
+    },
+  );
+  assert.equal(runtimeEval.effect, 'deny');
+  assert.ok(runtimeEval.errors.length > 0);
+  assert.equal(JSON.stringify(runtimeEval).includes(canary), false);
+
+  const reloadEngine = new EdgePolicyEngine({ custom_policies: 'permit(principal, action, resource);' });
+  try {
+    const reloadErr = reloadEngine.reloadCustomPolicies(badCedarBundle.custom_policies);
+    assert.equal(reloadErr.ok, false);
+    assert.equal(JSON.stringify(reloadErr).includes(canary), false);
+  } finally {
+    reloadEngine.free();
+  }
+
+  // 3. Tagged AttrValue depth bypass blocked even with permissive bundle limits
+  let deepTaggedRecord = { type: 'string', value: 'leaf' };
+  for (let i = 0; i < 45; i += 1) {
+    deepTaggedRecord = { type: 'record', value: { child: deepTaggedRecord } };
+  }
+  let deepTaggedSet = { type: 'string', value: 'leaf' };
+  for (let i = 0; i < 45; i += 1) {
+    deepTaggedSet = { type: 'set', value: [deepTaggedSet] };
+  }
+  const permissiveBundle = {
+    custom_policies: 'permit(principal, action, resource);',
+    limits: {
+      max_policy_bytes: 65536,
+      max_policy_count: 64,
+      max_entities: 64,
+      max_context_attrs: 64,
+      max_context_depth: 500,
+    },
+  };
+  for (const deepVal of [deepTaggedRecord, deepTaggedSet]) {
+    const res = evaluate(permissiveBundle, { ...validReq, context: { nested: deepVal } });
+    assert.equal(res.effect, 'deny');
+    assert.ok(res.errors.some((e) => e.includes('max_context_depth')));
+  }
+
+  // 4. Null attributes, u64::MAX / >i64::MAX, 1001-item batch, proto keys, and non-string JSON.stringify
+  const nullAttr = evaluate(permissiveBundle, { ...validReq, context: { empty: null } });
+  assert.equal(nullAttr.effect, 'deny');
+  assert.ok(nullAttr.errors.some((e) => e.includes('null')));
+
+  const u64Dec = evaluate(permissiveBundle, '{"principal":{"type":"User","id":"u1"},"action":"read","resource":{"type":"Doc","id":"d1"},"context":{"big":18446744073709551615}}');
+  assert.equal(u64Dec.effect, 'deny');
+  assert.ok(u64Dec.errors.some((e) => e.includes('64-bit integers')));
+
+  const overBatch = evaluateBatch(permissiveBundle, new Array(1001).fill(validReq));
+  assert.equal(overBatch.ok, false);
+  assert.equal(overBatch.decisions.length, 0);
+  assert.ok(String(overBatch.error || '').includes('1000'));
+
+  const protoDec = evaluate(
+    permissiveBundle,
+    '{"principal":{"type":"User","id":"u1"},"action":"read","resource":{"type":"Doc","id":"d1"},"context":{"__proto__":{"polluted":true}}}',
+  );
+  assert.equal(Object.hasOwn(protoDec, '__proto__'), false);
+
+  assert.throws(
+    () => evaluate(permissiveBundle, { toJSON: () => undefined }),
+    TypeError,
+  );
 });

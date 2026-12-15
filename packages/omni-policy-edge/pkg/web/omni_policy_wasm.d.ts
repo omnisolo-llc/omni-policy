@@ -40,7 +40,7 @@ export class WasmPolicyEngine {
 
 /**
  * Evaluates a single authorization request against a policy bundle.
- * Always fails closed to `Deny` with diagnostic `errors` on malformed input or compile/eval errors.
+ * Always fails closed to `Deny` with static non-echoing `errors` on malformed input or compile/eval errors.
  */
 export function evaluate(bundle_json: string, request_json: string): string;
 

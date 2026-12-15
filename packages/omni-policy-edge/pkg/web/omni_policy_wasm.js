@@ -141,7 +141,7 @@ if (Symbol.dispose) WasmPolicyEngine.prototype[Symbol.dispose] = WasmPolicyEngin
 
 /**
  * Evaluates a single authorization request against a policy bundle.
- * Always fails closed to `Deny` with diagnostic `errors` on malformed input or compile/eval errors.
+ * Always fails closed to `Deny` with static non-echoing `errors` on malformed input or compile/eval errors.
  * @param {string} bundle_json
  * @param {string} request_json
  * @returns {string}

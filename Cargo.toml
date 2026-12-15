@@ -77,8 +77,10 @@ name = "pack_security_cuj"
 path = "tests/pack_security_cuj.rs"
 required-features = ["all-packs"]
 
-[profile.release]
+[profile.wasm-release]
+inherits = "release"
 opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+strip = "debuginfo"
