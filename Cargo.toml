@@ -73,6 +73,10 @@ name = "oss_cuj_matrix"
 path = "tests/oss_cuj_matrix.rs"
 
 [[test]]
+name = "cedar_edge_corpus"
+path = "tests/cedar_edge_corpus.rs"
+
+[[test]]
 name = "pack_security_cuj"
 path = "tests/pack_security_cuj.rs"
 required-features = ["all-packs"]
