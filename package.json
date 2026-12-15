@@ -1,0 +1,37 @@
+{
+  "name": "@omnisolo/omni-policy-edge",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "WebAssembly and TypeScript edge bindings for the canonical omni-policy AWS Cedar authorization engine.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/omnisolo-llc/omni-policy.git"
+  },
+  "main": "./packages/omni-policy-edge/dist/index.js",
+  "types": "./packages/omni-policy-edge/dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./packages/omni-policy-edge/dist/index.d.ts",
+      "import": "./packages/omni-policy-edge/dist/index.js"
+    },
+    "./bundler": {
+      "types": "./packages/omni-policy-edge/dist/bundler.d.ts",
+      "import": "./packages/omni-policy-edge/dist/bundler.js"
+    },
+    "./wasm": {
+      "types": "./packages/omni-policy-edge/pkg/web/omni_policy_wasm_bg.wasm.d.ts",
+      "default": "./packages/omni-policy-edge/pkg/web/omni_policy_wasm_bg.wasm"
+    }
+  },
+  "files": [
+    "packages/omni-policy-edge/dist",
+    "packages/omni-policy-edge/pkg/web",
+    "packages/omni-policy-edge/package.json",
+    "LICENSE"
+  ],
+  "dependencies": {},
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
