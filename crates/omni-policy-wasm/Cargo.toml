@@ -1,0 +1,30 @@
+[package]
+name = "omni-policy-wasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/omnisolo-llc/omni-policy"
+description = "WebAssembly bindings for the canonical omni-policy AWS Cedar authorization engine"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+omni-policy = { path = "../..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.130"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
