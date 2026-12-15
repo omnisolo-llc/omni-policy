@@ -22,14 +22,20 @@ Non-overridable AWS Cedar authorization engine in pure safe Rust (`#![forbid(uns
 | `billing` | No | `Billing` pack (`Subject`, `App`, `Product`, `QuotaPool`, `PromoCode`) with cross-app, abuse-hold, trial & revocation invariants |
 | `all-packs` | No | Enables `tenant`, `agent`, `trading`, and `billing` |
 
+## Edge WASM Package
+
+- Rust WASM crate: [`crates/omni-policy-wasm`](crates/omni-policy-wasm) (`cdylib` + `rlib`, Apache-2.0) delegating directly to canonical `omni_policy`.
+- TypeScript edge package: [`packages/omni-policy-edge`](packages/omni-policy-edge) (`@omnisolo/omni-policy-edge`, Apache-2.0) providing universal `web` initialization and Cloudflare Workers static `.wasm` import (`@omnisolo/omni-policy-edge/bundler`).
+
 ## Verification
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
+cargo test --workspace --locked
 cargo test --all-targets --all-features --locked
-cargo test --no-default-features --locked
 cargo check --no-default-features --target wasm32-unknown-unknown --locked
+cd packages/omni-policy-edge && npm run build && npm run typecheck && npm test
 ```
 
 ## License

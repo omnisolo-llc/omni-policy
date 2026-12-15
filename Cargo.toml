@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/omni-policy-wasm"]
+resolver = "2"
+
 [package]
 name = "omni-policy"
 version = "0.1.0"
@@ -72,3 +76,9 @@ path = "tests/oss_cuj_matrix.rs"
 name = "pack_security_cuj"
 path = "tests/pack_security_cuj.rs"
 required-features = ["all-packs"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
