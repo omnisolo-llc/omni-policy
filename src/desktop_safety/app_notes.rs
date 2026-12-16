@@ -406,6 +406,9 @@ impl AppNotesStore {
         let parent = self.path.parent().ok_or_else(|| AppNotesError::Storage {
             detail: "notes path has no parent directory".to_string(),
         })?;
+        if parent.as_os_str().is_empty() {
+            return Ok(Path::new("."));
+        }
         let existed = parent.exists();
         fs::create_dir_all(parent).map_err(|err| AppNotesError::Storage {
             detail: err.to_string(),
@@ -494,7 +497,25 @@ fn open_private_rw(path: &Path) -> Result<fs::File, AppNotesError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|err| AppNotesError::Storage {
+    let file = opts.open(path).map_err(|err| AppNotesError::Storage {
         detail: err.to_string(),
-    })
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_relative_filename_resolves_parent_to_current_dir() {
+        let store = AppNotesStore::new("app-notes.json");
+        let parent = store.ensure_private_parent();
+        assert_eq!(parent, Ok(Path::new(".")));
+    }
 }

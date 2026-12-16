@@ -557,11 +557,17 @@ fn is_password_like_label(label: &str) -> bool {
 }
 
 fn is_refused_system_icon(icon: &str) -> bool {
-    let lower = icon.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "apple.logo" | "applelogo" | "windows.shield" | "uac.shield" | "system.lock" | "keychain"
-    )
+    readings(icon).iter().any(|reading| {
+        matches!(
+            reading.trim(),
+            "apple.logo"
+                | "applelogo"
+                | "windows.shield"
+                | "uac.shield"
+                | "system.lock"
+                | "keychain"
+        )
+    })
 }
 
 /// Detects overlay copy that asks the user to enter/share credentials or OTP codes
