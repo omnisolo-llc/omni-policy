@@ -25,8 +25,7 @@ const ERR_TAGGED_ATTR: &str = "invalid tagged Cedar attribute value";
 pub const ERR_ENGINE_INIT_FAILED: &str = "failed to compile Cedar policy bundle";
 const ERR_RESERVED_ATTRIBUTE: &str =
     "reserved security attribute cannot be supplied as a custom attribute";
-const ERR_RESERVED_POLICY_ID: &str =
-    "custom policy attempted to use reserved built-in policy ID";
+const ERR_RESERVED_POLICY_ID: &str = "custom policy attempted to use reserved built-in policy ID";
 const ERR_INVALID_BASELINE_POLICY: &str = "invalid baseline policy";
 const ERR_POLICY_PARSE: &str = "failed to parse Cedar policy set";
 const ERR_SCHEMA_PARSE: &str = "failed to parse Cedar schema";

@@ -22,11 +22,13 @@ agent = []
 trading = []
 billing = []
 all-packs = ["tenant", "agent", "trading", "billing"]
+desktop-safety = ["dep:regex"]
 
 [dependencies]
 arc-swap = { version = "1", optional = true }
 cedar-policy = "4.15"
 hex = "0.4"
+regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -80,6 +82,11 @@ path = "tests/cedar_edge_corpus.rs"
 name = "pack_security_cuj"
 path = "tests/pack_security_cuj.rs"
 required-features = ["all-packs"]
+
+[[test]]
+name = "desktop_safety_tests"
+path = "tests/desktop_safety_tests.rs"
+required-features = ["desktop-safety"]
 
 [profile.wasm-release]
 inherits = "release"

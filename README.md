@@ -21,6 +21,7 @@ Non-overridable AWS Cedar authorization engine in pure safe Rust (`#![forbid(uns
 | `trading` | No | `Trading` pack (`Account`, `Strategy`, `Agent`, `Order`, `Broker`, `Symbol`) with kill switch, paper fence, risk caps & approval thresholds |
 | `billing` | No | `Billing` pack (`Subject`, `App`, `Product`, `QuotaPool`, `PromoCode`) with cross-app, abuse-hold, trial & revocation invariants |
 | `all-packs` | No | Enables `tenant`, `agent`, `trading`, and `billing` |
+| `desktop-safety` | No | Reusable host/agent Desktop Safety Gate (shell obfuscation hard-deny, Unicode/multilingual risk floor, 5-mode execution state machine, Double-`Esc` kill switch & takeover detector, confirmation broker trait, and bounded `0600` per-app notes store) |
 
 ## Edge WASM Package
 
