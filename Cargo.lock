@@ -816,6 +816,7 @@ dependencies = [
  "arc-swap",
  "cedar-policy",
  "hex",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

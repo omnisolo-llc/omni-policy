@@ -2,7 +2,8 @@
 // Copyright (c) OmniSolo LLC.
 
 //! Non-overridable AWS Cedar authorization engine with hot-reload, shadow diffing, bounded DoS
-//! limits, and feature-gated domain packs (`tenant`, `agent`, `trading`, `billing`).
+//! limits, feature-gated domain packs (`tenant`, `agent`, `trading`, `billing`), and opt-in
+//! host/agent desktop safety enforcement (`desktop-safety`).
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,9 @@ pub mod limits;
     feature = "billing"
 ))]
 pub mod packs;
+
+#[cfg(feature = "desktop-safety")]
+pub mod desktop_safety;
 
 pub use bundle::{
     BaselinePolicy, CompiledBundle, PolicyBundle, REQUIRE_APPROVAL_ANNOTATION,
