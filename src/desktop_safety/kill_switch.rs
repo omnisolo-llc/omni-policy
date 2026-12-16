@@ -266,13 +266,10 @@ impl WatchState {
         }
     }
 
-    fn publish(&mut self, status: KillSwitchStatus) {
-        self.version = self.version.saturating_add(1);
+    fn publish(&mut self, status: KillSwitchStatus) -> Vec<Waker> {
+        self.version = self.version.wrapping_add(1);
         self.status = status;
-        let wakers = std::mem::take(&mut self.wakers);
-        for (_, waker) in wakers {
-            waker.wake();
-        }
+        std::mem::take(&mut self.wakers).into_values().collect()
     }
 }
 
@@ -430,10 +427,29 @@ impl KillSwitch {
         }
     }
 
-    fn publish_status(&self, status: KillSwitchStatus) {
-        if let Ok(mut guard) = self.watch.lock() {
-            guard.publish(status);
+    fn publish_status_locked(&self, status: KillSwitchStatus) -> Vec<Waker> {
+        self.watch
+            .lock()
+            .map(|mut guard| guard.publish(status))
+            .unwrap_or_default()
+    }
+
+    fn wake_all(wakers: Vec<Waker>) {
+        for waker in wakers {
+            waker.wake();
         }
+    }
+
+    fn record_takeover_locked(
+        &self,
+        guard: &mut InnerState,
+        reason: String,
+    ) -> (Vec<ReleaseEvent>, Vec<Waker>) {
+        let status = KillSwitchStatus::TakeoverPaused { reason };
+        guard.status = status.clone();
+        let release_events = guard.held.drain_release_events();
+        let wakers = self.publish_status_locked(status);
+        (release_events, wakers)
     }
 
     /// Subscribes to status transitions (`Armed`, `TakeoverPaused`, `EmergencyStopped`).
@@ -503,30 +519,36 @@ impl KillSwitch {
     /// Explicitly triggers emergency stop and immediately returns release events for all held inputs.
     pub fn trigger_emergency_stop(&self, reason: impl Into<String>) -> Vec<ReleaseEvent> {
         let reason = reason.into();
-        self.stopped.store(true, Ordering::Release);
-        let release_events = if let Ok(mut guard) = self.inner.lock() {
+        let status = KillSwitchStatus::EmergencyStopped { reason };
+        let (release_events, wakers) = if let Ok(mut guard) = self.inner.lock() {
+            self.stopped.store(true, Ordering::Release);
             guard.last_escape_at = None;
             guard.drift = None;
-            guard.status = KillSwitchStatus::EmergencyStopped {
-                reason: reason.clone(),
-            };
-            guard.held.drain_release_events()
+            guard.status = status.clone();
+            let release_events = guard.held.drain_release_events();
+            let wakers = self.publish_status_locked(status);
+            (release_events, wakers)
         } else {
-            Vec::new()
+            self.stopped.store(true, Ordering::Release);
+            let wakers = self.publish_status_locked(status);
+            (Vec::new(), wakers)
         };
-        self.publish_status(KillSwitchStatus::EmergencyStopped { reason });
+        Self::wake_all(wakers);
         release_events
     }
 
     /// Clears a takeover pause or emergency stop after explicit user resume.
     pub fn reset(&self) {
-        self.stopped.store(false, Ordering::Release);
-        if let Ok(mut guard) = self.inner.lock() {
+        let wakers = if let Ok(mut guard) = self.inner.lock() {
+            self.stopped.store(false, Ordering::Release);
             guard.last_escape_at = None;
             guard.drift = None;
             guard.status = KillSwitchStatus::Armed;
-        }
-        self.publish_status(KillSwitchStatus::Armed);
+            self.publish_status_locked(KillSwitchStatus::Armed)
+        } else {
+            Vec::new()
+        };
+        Self::wake_all(wakers);
     }
 
     /// Processes a host input event under `mode`.
@@ -582,15 +604,15 @@ impl KillSwitch {
                             guard.drift = None;
                             let reason =
                                 "Esc pressed twice within emergency stop window".to_string();
-                            guard.status = KillSwitchStatus::EmergencyStopped {
+                            let status = KillSwitchStatus::EmergencyStopped {
                                 reason: reason.clone(),
                             };
+                            guard.status = status.clone();
                             let release_events = guard.held.drain_release_events();
                             self.stopped.store(true, Ordering::Release);
+                            let wakers = self.publish_status_locked(status);
                             drop(guard);
-                            self.publish_status(KillSwitchStatus::EmergencyStopped {
-                                reason: reason.clone(),
-                            });
+                            Self::wake_all(wakers);
                             return KillSwitchAction::EmergencyStopped {
                                 reason,
                                 release_events,
@@ -600,14 +622,10 @@ impl KillSwitch {
                     guard.last_escape_at = Some(*timestamp);
                     if mode.monitors_physical_takeover() {
                         let reason = "physical Escape key pressed during Drive/DryRun".to_string();
-                        guard.status = KillSwitchStatus::TakeoverPaused {
-                            reason: reason.clone(),
-                        };
-                        let release_events = guard.held.drain_release_events();
+                        let (release_events, wakers) =
+                            self.record_takeover_locked(&mut guard, reason.clone());
                         drop(guard);
-                        self.publish_status(KillSwitchStatus::TakeoverPaused {
-                            reason: reason.clone(),
-                        });
+                        Self::wake_all(wakers);
                         return KillSwitchAction::TakeoverPaused {
                             reason,
                             release_events,
@@ -618,14 +636,10 @@ impl KillSwitch {
 
                 if mode.monitors_physical_takeover() {
                     let reason = format!("physical keyboard takeover ({key})");
-                    guard.status = KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    };
-                    let release_events = guard.held.drain_release_events();
+                    let (release_events, wakers) =
+                        self.record_takeover_locked(&mut guard, reason.clone());
                     drop(guard);
-                    self.publish_status(KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    });
+                    Self::wake_all(wakers);
                     return KillSwitchAction::TakeoverPaused {
                         reason,
                         release_events,
@@ -645,14 +659,10 @@ impl KillSwitch {
                 guard.user_event_count = guard.user_event_count.saturating_add(1);
                 if mode.monitors_physical_takeover() {
                     let reason = format!("physical mouse click takeover ({button:?})");
-                    guard.status = KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    };
-                    let release_events = guard.held.drain_release_events();
+                    let (release_events, wakers) =
+                        self.record_takeover_locked(&mut guard, reason.clone());
                     drop(guard);
-                    self.publish_status(KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    });
+                    Self::wake_all(wakers);
                     return KillSwitchAction::TakeoverPaused {
                         reason,
                         release_events,
@@ -667,14 +677,10 @@ impl KillSwitch {
                 guard.user_event_count = guard.user_event_count.saturating_add(1);
                 if mode.monitors_physical_takeover() {
                     let reason = "physical scroll takeover".to_string();
-                    guard.status = KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    };
-                    let release_events = guard.held.drain_release_events();
+                    let (release_events, wakers) =
+                        self.record_takeover_locked(&mut guard, reason.clone());
                     drop(guard);
-                    self.publish_status(KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    });
+                    Self::wake_all(wakers);
                     return KillSwitchAction::TakeoverPaused {
                         reason,
                         release_events,
@@ -755,14 +761,10 @@ impl KillSwitch {
                         elapsed.as_millis()
                     );
                     guard.drift = None;
-                    guard.status = KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    };
-                    let release_events = guard.held.drain_release_events();
+                    let (release_events, wakers) =
+                        self.record_takeover_locked(&mut guard, reason.clone());
                     drop(guard);
-                    self.publish_status(KillSwitchStatus::TakeoverPaused {
-                        reason: reason.clone(),
-                    });
+                    Self::wake_all(wakers);
                     return KillSwitchAction::TakeoverPaused {
                         reason,
                         release_events,

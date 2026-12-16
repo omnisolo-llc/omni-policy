@@ -67,6 +67,67 @@ fn is_bare_shell_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '/' | '-' | ':' | '\\' | '=')
 }
 
+fn is_ansi_c_decoded_char(ch: char) -> bool {
+    is_bare_shell_word_char(ch)
+        || matches!(
+            ch,
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '|'
+                | ';'
+                | '&'
+                | '>'
+                | '<'
+                | '('
+                | ')'
+                | '$'
+                | '?'
+                | '*'
+                | '~'
+                | '!'
+                | '@'
+                | '#'
+                | '%'
+                | '+'
+                | ','
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '\''
+                | '"'
+        )
+}
+
+fn push_ansi_c_char(out: &mut String, ch: char) -> bool {
+    if !is_ansi_c_decoded_char(ch) {
+        return false;
+    }
+    match ch {
+        '\t' => out.push(' '),
+        '\r' => out.push('\n'),
+        other => out.push(other),
+    }
+    true
+}
+
+fn find_ansi_c_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn decode_ansi_c_inner(inner: &str) -> Option<String> {
     let mut out = String::with_capacity(inner.len());
     let bytes = inner.as_bytes();
@@ -81,11 +142,9 @@ fn decode_ansi_c_inner(inner: &str) -> Option<String> {
                     if !byte.is_ascii() {
                         return None;
                     }
-                    let decoded = byte as char;
-                    if !is_bare_shell_word_char(decoded) && decoded != ' ' {
+                    if !push_ansi_c_char(&mut out, byte as char) {
                         return None;
                     }
-                    out.push(decoded);
                     i += 4;
                     continue;
                 }
@@ -93,10 +152,9 @@ fn decode_ansi_c_inner(inner: &str) -> Option<String> {
                     let hex = inner.get(i + 2..i + 6)?;
                     let cp = u32::from_str_radix(hex, 16).ok()?;
                     let decoded = char::from_u32(cp)?;
-                    if !is_bare_shell_word_char(decoded) && decoded != ' ' {
+                    if !push_ansi_c_char(&mut out, decoded) {
                         return None;
                     }
-                    out.push(decoded);
                     i += 6;
                     continue;
                 }
@@ -104,10 +162,9 @@ fn decode_ansi_c_inner(inner: &str) -> Option<String> {
                     let hex = inner.get(i + 2..i + 10)?;
                     let cp = u32::from_str_radix(hex, 16).ok()?;
                     let decoded = char::from_u32(cp)?;
-                    if !is_bare_shell_word_char(decoded) && decoded != ' ' {
+                    if !push_ansi_c_char(&mut out, decoded) {
                         return None;
                     }
-                    out.push(decoded);
                     i += 10;
                     continue;
                 }
@@ -126,11 +183,9 @@ fn decode_ansi_c_inner(inner: &str) -> Option<String> {
                         return None;
                     }
                     let byte = u8::try_from(val).ok()?;
-                    let decoded = byte as char;
-                    if !is_bare_shell_word_char(decoded) && decoded != ' ' {
+                    if !push_ansi_c_char(&mut out, byte as char) {
                         return None;
                     }
-                    out.push(decoded);
                     i += 1 + consumed;
                     continue;
                 }
@@ -139,14 +194,33 @@ fn decode_ansi_c_inner(inner: &str) -> Option<String> {
                     i += 2;
                     continue;
                 }
+                b'n' | b'r' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                    continue;
+                }
                 _ => {}
             }
         }
         let ch = inner[i..].chars().next()?;
-        if !is_bare_shell_word_char(ch) {
+        if !push_ansi_c_char(&mut out, ch) {
             return None;
         }
-        out.push(ch);
         i += ch.len_utf8();
     }
     Some(out)
@@ -158,7 +232,7 @@ fn unwrap_shell_quotes(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-            if let Some(rel_end) = input[i + 2..].find('\'') {
+            if let Some(rel_end) = find_ansi_c_end(&input[i + 2..]) {
                 let inner = &input[i + 2..i + 2 + rel_end];
                 if let Some(decoded) = decode_ansi_c_inner(inner) {
                     out.push_str(&decoded);
@@ -237,7 +311,8 @@ pub fn matches_posix_shell_deny(raw_text: &str) -> Option<&'static str> {
 }
 
 fn strip_token_cmd_head(token: &str) -> &str {
-    let leading = token.trim_start_matches(['(', '{', '"', '\'']);
+    let without_ansi_prefix = token.strip_prefix("$'").unwrap_or(token);
+    let leading = without_ansi_prefix.trim_start_matches(['(', '{', '"', '\'']);
     let end = leading
         .find([';', '&', '>', '<', ')', '}', '"', '\''])
         .unwrap_or(leading.len());

@@ -296,6 +296,17 @@ impl SafetyGate {
             );
         };
 
+        if !self.config.risk_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.config.risk_threshold)
+        {
+            return RiskVerdict::confirm(
+                "invalid_risk_threshold",
+                "configured risk_threshold is not finite in 0.0..=1.0 (failing closed)",
+                Some(score),
+                false,
+            );
+        }
+
         if score >= self.config.risk_threshold {
             return RiskVerdict::confirm(
                 "risk_threshold",
@@ -317,9 +328,12 @@ impl SafetyGate {
     /// held keys/buttons (preventing split-command chord bypasses and fast-path drift).
     #[must_use]
     pub fn ordered_verdict(&self, cmd: &DesktopAction, mut verdict: RiskVerdict) -> RiskVerdict {
-        if verdict.action == VerdictAction::Allow {
+        if verdict.action != VerdictAction::Deny {
             if let Some(again) = self.rule_check(cmd, &[]) {
-                if again.action != VerdictAction::Allow {
+                if again.action == VerdictAction::Deny
+                    || (verdict.action == VerdictAction::Allow
+                        && again.action != VerdictAction::Allow)
+                {
                     verdict = again;
                 }
             }
@@ -395,7 +409,7 @@ impl SafetyGate {
                             .unwrap_or_default(),
                         risk_score: v.risk_score,
                         timeout_ms: u64::try_from(self.config.confirmation_timeout.as_millis())
-                            .unwrap_or(30_000),
+                            .unwrap_or(u64::MAX),
                     };
                     broker.request_confirmation(req).await
                 } else {
