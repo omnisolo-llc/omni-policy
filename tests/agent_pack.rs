@@ -243,3 +243,44 @@ fn agent_require_approval_gates_and_schema_validation() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn agent_entities_attach_workspace_parent_and_malformed_denied_paths_fail_closed() -> TestResult {
+    // Workspace-scoped hierarchy policy uses `principal in Agent::Workspace::"ws_1"` and
+    // `resource in Agent::Workspace::"ws_1"`.
+    let hierarchy_policy = r#"
+permit(
+    principal in Agent::Workspace::"ws_1",
+    action == Agent::Action::"InvokeTool",
+    resource in Agent::Workspace::"ws_1"
+);
+permit(
+    principal in Agent::Workspace::"ws_1",
+    action == Agent::Action::"ReadFile",
+    resource == Agent::Workspace::"ws_1"
+);
+"#;
+    let engine = AgentPolicyEngine::new(hierarchy_policy)?;
+    let agent = AgentPrincipal::new("agent_h", "tenant_a", "ws_1")?;
+    let tool = AgentTool::new("tool_h", "tenant_a", "ws_1", "search")?;
+    assert!(engine
+        .authorize_invoke_tool(&agent, &tool, AgentActionContext::default())?
+        .is_allowed());
+
+    // Malformed denied_paths entry (traversal `..` or NUL) MUST fail closed for all paths!
+    let ws_bad_traversal =
+        AgentWorkspace::new("ws_1", "tenant_a")?.with_denied_paths(["/etc/../shadow"]);
+    assert!(ws_bad_traversal.is_path_denied("/app/safe.txt"));
+    let denied_dec = engine.authorize_file_access(
+        &agent,
+        &ws_bad_traversal,
+        false,
+        "/app/safe.txt",
+        AgentActionContext::default(),
+    )?;
+    assert!(denied_dec.is_denied_by_builtin());
+
+    let ws_bad_nul = AgentWorkspace::new("ws_1", "tenant_a")?.with_denied_paths(["/etc/\0passwd"]);
+    assert!(ws_bad_nul.is_path_denied("/app/safe.txt"));
+    Ok(())
+}

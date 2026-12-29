@@ -31,6 +31,14 @@ pub mod safety_text;
 pub mod safety_types;
 pub mod shell_deny;
 
+pub(crate) fn cached_regex(
+    cell: &'static std::sync::OnceLock<Option<regex::Regex>>,
+    pattern: &'static str,
+) -> Option<&'static regex::Regex> {
+    cell.get_or_init(|| regex::Regex::new(pattern).ok())
+        .as_ref()
+}
+
 pub use app_notes::{
     app_key, AppNotesConfig, AppNotesError, AppNotesStore, ScopedAppNotes, APP_NOTES_FILE_NAME,
     DEFAULT_MAX_APPS, DEFAULT_MAX_APP_NAME_CHARS, DEFAULT_MAX_NOTES_PER_APP,

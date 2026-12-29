@@ -172,11 +172,22 @@ pub fn fail_closed_decision(bundle_hash: String, message: String) -> PolicyDecis
     }
 }
 
-fn is_known_attr_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "bool" | "long" | "string" | "entity_ref" | "set" | "record"
-    )
+fn is_matching_tagged_attr(tag: &str, inner: &serde_json::Value) -> bool {
+    match tag {
+        "bool" => inner.is_boolean(),
+        "long" => inner.is_number(),
+        "string" => inner.is_string(),
+        "entity_ref" => inner.as_object().is_some_and(|obj| {
+            obj.len() == 2
+                && obj
+                    .get("entity_type")
+                    .is_some_and(serde_json::Value::is_string)
+                && obj.get("id").is_some_and(serde_json::Value::is_string)
+        }),
+        "set" => inner.is_array(),
+        "record" => inner.is_object(),
+        _ => false,
+    }
 }
 
 fn convert_tagged_attr_value(
@@ -264,11 +275,13 @@ fn json_to_attr_value(value: serde_json::Value, depth: usize) -> Result<AttrValu
         }
         serde_json::Value::Object(mut map) => {
             let is_tagged = map.len() == 2
-                && map
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(is_known_attr_tag)
-                && map.contains_key("value");
+                && match (
+                    map.get("type").and_then(serde_json::Value::as_str),
+                    map.get("value"),
+                ) {
+                    (Some(tag), Some(inner)) => is_matching_tagged_attr(tag, inner),
+                    _ => false,
+                };
             if is_tagged {
                 if let (Some(serde_json::Value::String(tag)), Some(inner)) =
                     (map.remove("type"), map.remove("value"))
@@ -338,6 +351,11 @@ pub fn parse_bundle_input(bundle_json: &str) -> Result<PolicyBundle, PolicyError
         bundle = bundle.with_schema(schema);
     }
     if let Some(mut limits) = input.limits {
+        let ceiling = EvaluationLimits::default();
+        limits.max_policy_bytes = limits.max_policy_bytes.min(ceiling.max_policy_bytes);
+        limits.max_policy_count = limits.max_policy_count.min(ceiling.max_policy_count);
+        limits.max_entities = limits.max_entities.min(ceiling.max_entities);
+        limits.max_context_attrs = limits.max_context_attrs.min(ceiling.max_context_attrs);
         limits.max_context_depth = limits.max_context_depth.min(MAX_JSON_DEPTH);
         bundle = bundle.with_limits(limits);
     }

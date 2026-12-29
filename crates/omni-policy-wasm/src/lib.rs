@@ -475,4 +475,66 @@ mod tests {
         assert_eq!(dec.effect, DecisionEffect::Deny);
         assert!(dec.errors.iter().any(|e| e.contains("max_context_depth")));
     }
+
+    #[test]
+    fn wasm_clamps_all_limits_and_preserves_two_key_cedar_records() {
+        // 1. Two-key Cedar records with `type` + `value` keys whose value type does not match the
+        // tagged AttrValue shape are treated as normal Cedar records (no false tagged collision).
+        let record_bundle = serde_json::json!({
+            "custom_policies": r#"
+                permit(principal, action, resource) when {
+                    context.meta.type == "set" &&
+                    context.meta.value == "admin" &&
+                    context.flag.type == "bool" &&
+                    context.flag.value == "yes"
+                };
+            "#
+        })
+        .to_string();
+        let record_req = serde_json::json!({
+            "principal": { "type": "User", "id": "alice" },
+            "action": "read",
+            "resource": { "type": "Document", "id": "doc1" },
+            "context": {
+                "meta": { "type": "set", "value": "admin" },
+                "flag": { "type": "bool", "value": "yes" }
+            }
+        })
+        .to_string();
+        let dec: PolicyDecision = serde_json::from_str(&evaluate(&record_bundle, &record_req))
+            .unwrap_or_else(|_| fail_closed_decision(String::new(), "parse failed".to_owned()));
+        assert_eq!(dec.effect, DecisionEffect::Allow);
+
+        // 2. All EvaluationLimits fields are clamped to safe defaults (max_context_attrs <= 64).
+        let mut big_ctx = serde_json::Map::new();
+        for i in 0..80 {
+            big_ctx.insert(format!("k{i}"), serde_json::json!(i));
+        }
+        let clamped_bundle = serde_json::json!({
+            "custom_policies": "permit(principal, action, resource);",
+            "limits": {
+                "max_policy_bytes": 99_999_999,
+                "max_policy_count": 99_999,
+                "max_entities": 99_999,
+                "max_context_attrs": 99_999,
+                "max_context_depth": 99_999
+            }
+        })
+        .to_string();
+        let big_ctx_req = serde_json::json!({
+            "principal": { "type": "User", "id": "alice" },
+            "action": "read",
+            "resource": { "type": "Document", "id": "doc1" },
+            "context": big_ctx
+        })
+        .to_string();
+        let clamped_dec: PolicyDecision =
+            serde_json::from_str(&evaluate(&clamped_bundle, &big_ctx_req))
+                .unwrap_or_else(|_| fail_closed_decision(String::new(), "parse failed".to_owned()));
+        assert_eq!(clamped_dec.effect, DecisionEffect::Deny);
+        assert!(clamped_dec
+            .errors
+            .iter()
+            .any(|e| e.contains("max_context_attrs")));
+    }
 }

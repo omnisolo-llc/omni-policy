@@ -30,9 +30,13 @@ let initPromise: Promise<void> | null = null;
 
 function readNodeWasmBytes(): Uint8Array | null {
   try {
-    const proc = globalThis.process as
-      | { getBuiltinModule?: (id: string) => { readFileSync?: (url: URL) => Uint8Array } }
-      | undefined;
+    const proc = (
+      globalThis as {
+        process?: {
+          getBuiltinModule?: (id: string) => { readFileSync?: (url: URL) => Uint8Array };
+        };
+      }
+    ).process;
     if (typeof proc?.getBuiltinModule !== 'function') {
       return null;
     }
@@ -44,6 +48,17 @@ function readNodeWasmBytes(): Uint8Array | null {
     return fs.readFileSync(wasmUrl);
   } catch {
     return null;
+  }
+}
+
+function callWasm<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError) {
+      initialized = false;
+    }
+    throw err;
   }
 }
 
@@ -103,6 +118,19 @@ function parseSafeJson<T>(raw: string): T {
   return JSON.parse(raw, (key, value) => (FORBIDDEN_PROTO_KEYS.has(key) ? undefined : value)) as T;
 }
 
+function assertUtf8ByteLimit(text: string, label: string): void {
+  if (text.length > MAX_WASM_INPUT_BYTES) {
+    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
+  }
+  // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes; only encode when near the cap.
+  if (
+    text.length * 3 > MAX_WASM_INPUT_BYTES &&
+    UTF8_ENCODER.encode(text).byteLength > MAX_WASM_INPUT_BYTES
+  ) {
+    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
+  }
+}
+
 function serializeBoundedInput(value: unknown, label: string, expectArray = false): string {
   if (value === undefined || value === null) {
     throw new TypeError(`${label} must be a non-null JSON object or string`);
@@ -124,12 +152,7 @@ function serializeBoundedInput(value: unknown, label: string, expectArray = fals
   if (typeof serialized !== 'string') {
     throw new TypeError(`${label} must serialize to a JSON string`);
   }
-  if (serialized.length > MAX_WASM_INPUT_BYTES) {
-    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-  }
-  if (UTF8_ENCODER.encode(serialized).byteLength > MAX_WASM_INPUT_BYTES) {
-    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-  }
+  assertUtf8ByteLimit(serialized, label);
   return serialized;
 }
 
@@ -137,19 +160,14 @@ function assertBoundedString(value: unknown, label: string): string {
   if (typeof value !== 'string') {
     throw new TypeError(`${label} must be a string`);
   }
-  if (value.length > MAX_WASM_INPUT_BYTES) {
-    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-  }
-  if (UTF8_ENCODER.encode(value).byteLength > MAX_WASM_INPUT_BYTES) {
-    throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-  }
+  assertUtf8ByteLimit(value, label);
   return value;
 }
 
 export function validatePolicies(bundle: PolicyBundleInput | string): PolicyValidationResult {
   ensureInitializedSync();
   const bundleStr = serializeBoundedInput(bundle, 'bundle');
-  return parseSafeJson<PolicyValidationResult>(wasmValidatePolicies(bundleStr));
+  return parseSafeJson<PolicyValidationResult>(callWasm(() => wasmValidatePolicies(bundleStr)));
 }
 
 export function evaluate(
@@ -159,7 +177,7 @@ export function evaluate(
   ensureInitializedSync();
   const bundleStr = serializeBoundedInput(bundle, 'bundle');
   const reqStr = serializeBoundedInput(request, 'request');
-  return parseSafeJson<PolicyDecision>(wasmEvaluate(bundleStr, reqStr));
+  return parseSafeJson<PolicyDecision>(callWasm(() => wasmEvaluate(bundleStr, reqStr)));
 }
 
 export function isAuthorized(
@@ -169,7 +187,7 @@ export function isAuthorized(
   ensureInitializedSync();
   const bundleStr = serializeBoundedInput(bundle, 'bundle');
   const reqStr = serializeBoundedInput(request, 'request');
-  return parseSafeJson<PolicyDecision>(wasmIsAuthorized(bundleStr, reqStr));
+  return parseSafeJson<PolicyDecision>(callWasm(() => wasmIsAuthorized(bundleStr, reqStr)));
 }
 
 export function evaluateBatch(
@@ -179,7 +197,7 @@ export function evaluateBatch(
   ensureInitializedSync();
   const bundleStr = serializeBoundedInput(bundle, 'bundle');
   const reqsStr = serializeBoundedInput(requests, 'requests', true);
-  return parseSafeJson<PolicyBatchResult>(wasmEvaluateBatch(bundleStr, reqsStr));
+  return parseSafeJson<PolicyBatchResult>(callWasm(() => wasmEvaluateBatch(bundleStr, reqsStr)));
 }
 
 export function evaluateWithShadow(
@@ -191,7 +209,9 @@ export function evaluateWithShadow(
   const bundleStr = serializeBoundedInput(bundle, 'bundle');
   const shadowStr = assertBoundedString(shadowCustomPolicies, 'shadowCustomPolicies');
   const reqStr = serializeBoundedInput(request, 'request');
-  return parseSafeJson<PolicyShadowResult>(wasmEvaluateWithShadow(bundleStr, shadowStr, reqStr));
+  return parseSafeJson<PolicyShadowResult>(
+    callWasm(() => wasmEvaluateWithShadow(bundleStr, shadowStr, reqStr)),
+  );
 }
 
 export class EdgePolicyEngine {
@@ -200,21 +220,23 @@ export class EdgePolicyEngine {
   constructor(bundle: PolicyBundleInput | string) {
     ensureInitializedSync();
     const bundleStr = serializeBoundedInput(bundle, 'bundle');
-    this.raw = new RawWasmPolicyEngine(bundleStr);
+    this.raw = callWasm(() => new RawWasmPolicyEngine(bundleStr));
   }
 
   bundleHash(): string {
-    return this.raw.bundleHash();
+    return callWasm(() => this.raw.bundleHash());
   }
 
   reloadCustomPolicies(customPolicies: string): PolicyReloadResult {
     const policyStr = assertBoundedString(customPolicies, 'customPolicies');
-    return parseSafeJson<PolicyReloadResult>(this.raw.reloadCustomPolicies(policyStr));
+    return parseSafeJson<PolicyReloadResult>(
+      callWasm(() => this.raw.reloadCustomPolicies(policyStr)),
+    );
   }
 
   evaluate(request: PolicyRequestInput | string): PolicyDecision {
     const reqStr = serializeBoundedInput(request, 'request');
-    return parseSafeJson<PolicyDecision>(this.raw.evaluate(reqStr));
+    return parseSafeJson<PolicyDecision>(callWasm(() => this.raw.evaluate(reqStr)));
   }
 
   isAuthorized(request: PolicyRequestInput | string): PolicyDecision {
@@ -223,7 +245,7 @@ export class EdgePolicyEngine {
 
   evaluateBatch(requests: readonly PolicyRequestInput[] | string): PolicyBatchResult {
     const reqsStr = serializeBoundedInput(requests, 'requests', true);
-    return parseSafeJson<PolicyBatchResult>(this.raw.evaluateBatch(reqsStr));
+    return parseSafeJson<PolicyBatchResult>(callWasm(() => this.raw.evaluateBatch(reqsStr)));
   }
 
   evaluateWithShadow(
@@ -232,10 +254,12 @@ export class EdgePolicyEngine {
   ): PolicyShadowResult {
     const shadowStr = assertBoundedString(shadowCustomPolicies, 'shadowCustomPolicies');
     const reqStr = serializeBoundedInput(request, 'request');
-    return parseSafeJson<PolicyShadowResult>(this.raw.evaluateWithShadow(shadowStr, reqStr));
+    return parseSafeJson<PolicyShadowResult>(
+      callWasm(() => this.raw.evaluateWithShadow(shadowStr, reqStr)),
+    );
   }
 
   free(): void {
-    this.raw.free();
+    callWasm(() => this.raw.free());
   }
 }

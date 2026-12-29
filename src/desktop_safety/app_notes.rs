@@ -11,7 +11,7 @@ use super::safety_text::{is_invisible_char, is_line_break_char};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,6 +19,10 @@ use thiserror::Error;
 
 /// Canonical filename for per-app notes inside an agent data directory.
 pub const APP_NOTES_FILE_NAME: &str = "app-notes.json";
+/// Supported on-disk JSON schema version for [`AppNotesStore`].
+pub const APP_NOTES_SCHEMA_VERSION: u32 = 1;
+/// Hard maximum byte size read from disk when loading `app-notes.json`.
+pub const MAX_APP_NOTES_FILE_BYTES: u64 = 1_048_576;
 /// Default maximum number of distinct applications stored.
 pub const DEFAULT_MAX_APPS: usize = 10;
 /// Default maximum number of note lines per application.
@@ -292,6 +296,7 @@ impl AppNotesStore {
     /// Removes all stored app notes and deletes the backing JSON file.
     pub fn clear_all(&self) -> Result<(), AppNotesError> {
         self.with_exclusive_lock(|| {
+            reject_if_symlink(&self.path, "notes file")?;
             if let Err(err) = fs::remove_file(&self.path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     return Err(AppNotesError::Storage {
@@ -304,8 +309,30 @@ impl AppNotesStore {
     }
 
     fn read_sanitized(&self) -> Result<BTreeMap<String, Vec<String>>, AppNotesError> {
-        let raw = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(AppNotesError::Storage {
+                        detail: "notes file must be a regular non-symlink file".to_string(),
+                    });
+                }
+                if meta.len() > MAX_APP_NOTES_FILE_BYTES {
+                    return Err(AppNotesError::Storage {
+                        detail: format!(
+                            "notes file exceeds maximum size of {MAX_APP_NOTES_FILE_BYTES} bytes"
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => {
+                return Err(AppNotesError::Storage {
+                    detail: err.to_string(),
+                });
+            }
+        }
+        let file = match open_private_read(&self.path) {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(err) => {
                 return Err(AppNotesError::Storage {
@@ -313,10 +340,39 @@ impl AppNotesStore {
                 });
             }
         };
+        let meta = file.metadata().map_err(|err| AppNotesError::Storage {
+            detail: err.to_string(),
+        })?;
+        if !meta.is_file() {
+            return Err(AppNotesError::Storage {
+                detail: "notes file must be a regular file".to_string(),
+            });
+        }
+        let mut raw = String::new();
+        file.take(MAX_APP_NOTES_FILE_BYTES.saturating_add(1))
+            .read_to_string(&mut raw)
+            .map_err(|err| AppNotesError::Storage {
+                detail: err.to_string(),
+            })?;
+        if raw.len() as u64 > MAX_APP_NOTES_FILE_BYTES {
+            return Err(AppNotesError::Storage {
+                detail: format!(
+                    "notes file exceeds maximum size of {MAX_APP_NOTES_FILE_BYTES} bytes"
+                ),
+            });
+        }
         let parsed: PersistedAppNotesFile =
             serde_json::from_str(&raw).map_err(|err| AppNotesError::Storage {
                 detail: format!("invalid JSON: {err}"),
             })?;
+        if parsed.version != APP_NOTES_SCHEMA_VERSION {
+            return Err(AppNotesError::Storage {
+                detail: format!(
+                    "unsupported app-notes schema version: {} (expected {})",
+                    parsed.version, APP_NOTES_SCHEMA_VERSION
+                ),
+            });
+        }
         // Enforce caps and deduplicate normalized app keys even if edited manually on disk.
         let mut sanitized: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut key_to_stored: BTreeMap<String, String> = BTreeMap::new();
@@ -354,6 +410,7 @@ impl AppNotesStore {
     }
 
     fn write_atomic(&self, apps: &BTreeMap<String, Vec<String>>) -> Result<(), AppNotesError> {
+        reject_if_symlink(&self.path, "notes file")?;
         if apps.is_empty() {
             if let Err(err) = fs::remove_file(&self.path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
@@ -366,7 +423,7 @@ impl AppNotesStore {
         }
         let parent = self.ensure_private_parent()?;
         let payload = PersistedAppNotesFile {
-            version: 1,
+            version: APP_NOTES_SCHEMA_VERSION,
             apps: apps.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&payload).map_err(|err| AppNotesError::Storage {
@@ -409,10 +466,40 @@ impl AppNotesStore {
         if parent.as_os_str().is_empty() {
             return Ok(Path::new("."));
         }
-        let existed = parent.exists();
-        fs::create_dir_all(parent).map_err(|err| AppNotesError::Storage {
+        let existed = match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppNotesError::Storage {
+                        detail: "notes parent directory must not be a symlink".to_string(),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(AppNotesError::Storage {
+                        detail: "notes parent path is not a directory".to_string(),
+                    });
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(AppNotesError::Storage {
+                    detail: err.to_string(),
+                });
+            }
+        };
+        if !existed {
+            fs::create_dir_all(parent).map_err(|err| AppNotesError::Storage {
+                detail: err.to_string(),
+            })?;
+        }
+        let meta = fs::symlink_metadata(parent).map_err(|err| AppNotesError::Storage {
             detail: err.to_string(),
         })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(AppNotesError::Storage {
+                detail: "notes parent directory must be a real non-symlink directory".to_string(),
+            });
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -467,13 +554,84 @@ fn rename_with_sharing_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
+fn reject_if_symlink(path: &Path, label: &str) -> Result<(), AppNotesError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(AppNotesError::Storage {
+            detail: format!("{label} must not be a symlink"),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppNotesError::Storage {
+            detail: err.to_string(),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn apply_no_follow(opts: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_NOFOLLOW_FLAG: i32 = 0x20000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW_FLAG: i32 = 0x10000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const O_NOFOLLOW_FLAG: i32 = 0x0100;
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const O_NOFOLLOW_FLAG: i32 = 0;
+
+    if O_NOFOLLOW_FLAG != 0 {
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+}
+
+fn open_private_read(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    apply_no_follow(&mut opts);
+    opts.open(path)
+}
+
 fn create_private_file(path: &Path) -> Result<fs::File, AppNotesError> {
+    reject_if_symlink(path, "temporary notes file")?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        apply_no_follow(&mut opts);
     }
     let file = opts.open(path).map_err(|err| AppNotesError::Storage {
         detail: err.to_string(),
@@ -490,16 +648,26 @@ fn create_private_file(path: &Path) -> Result<fs::File, AppNotesError> {
 }
 
 fn open_private_rw(path: &Path) -> Result<fs::File, AppNotesError> {
+    reject_if_symlink(path, "notes lock file")?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        apply_no_follow(&mut opts);
     }
     let file = opts.open(path).map_err(|err| AppNotesError::Storage {
         detail: err.to_string(),
     })?;
+    let meta = file.metadata().map_err(|err| AppNotesError::Storage {
+        detail: err.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(AppNotesError::Storage {
+            detail: "notes lock path must be a regular file".to_string(),
+        });
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

@@ -383,4 +383,33 @@ test('r2 security regressions: clean .wasm binary, non-echoing errors, tagged de
     () => evaluate(permissiveBundle, { toJSON: () => undefined }),
     TypeError,
   );
+
+  // 5. Two-key Cedar records with `type`/`value` keys evaluate without tagged-AttrValue collision.
+  const twoKeyRecordBundle = {
+    custom_policies:
+      'permit(principal, action, resource) when { context.meta.type == "set" && context.meta.value == "admin" };',
+  };
+  const twoKeyDec = evaluate(twoKeyRecordBundle, {
+    ...validReq,
+    context: { meta: { type: 'set', value: 'admin' } },
+  });
+  assert.equal(twoKeyDec.effect, 'allow');
+
+  // 6. Clamped EvaluationLimits reject >64 context attrs even when bundle requests 10000.
+  const manyAttrs = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`k${i}`, i]));
+  const clampedAttrsDec = evaluate(
+    {
+      custom_policies: 'permit(principal, action, resource);',
+      limits: {
+        max_policy_bytes: 10000000,
+        max_policy_count: 10000,
+        max_entities: 10000,
+        max_context_attrs: 10000,
+        max_context_depth: 500,
+      },
+    },
+    { ...validReq, context: manyAttrs },
+  );
+  assert.equal(clampedAttrsDec.effect, 'deny');
+  assert.ok(clampedAttrsDec.errors.some((e) => e.includes('max_context_attrs')));
 });

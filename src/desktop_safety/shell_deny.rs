@@ -3,15 +3,9 @@
 
 //! Shell obfuscation deobfuscators and hard-deny POSIX + Windows command rules.
 
+use super::cached_regex;
 use regex::Regex;
 use std::sync::OnceLock;
-
-fn cached_regex(
-    cell: &'static OnceLock<Option<Regex>>,
-    pattern: &'static str,
-) -> Option<&'static Regex> {
-    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
-}
 
 /// Undoes POSIX shell obfuscation for the hard-deny check ONLY (never mutates typed text):
 /// - `$IFS`, `${IFS}`, `${IFS:-...}` -> space

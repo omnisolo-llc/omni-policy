@@ -300,3 +300,66 @@ fn trading_human_approval_threshold_and_risk_limit_modification() -> TestResult 
     ));
     Ok(())
 }
+
+#[test]
+fn trading_account_trims_allowed_and_denied_symbols() -> TestResult {
+    let engine = TradingPolicyEngine::new("permit(principal, action, resource);")?;
+    let account = TradingAccount::new("acct_trim", "tenant_a")?
+        .with_live_mode(true, true, false)
+        .with_risk_caps(5_000_000, 1_000, 2_000, 5_000_000)
+        .with_allowed_symbols(["  aapl  ", "\tmsft\n", "   "])
+        .with_denied_symbols(["  gme  ", "   "]);
+    assert_eq!(account.allowed_symbols, vec!["AAPL", "MSFT"]);
+    assert_eq!(account.denied_symbols, vec!["GME"]);
+
+    let strategy = TradingStrategy::new("strat_trim", "acct_trim")?
+        .with_caps(5_000_000, 1_000)
+        .with_live_mode(false, true);
+    let broker = TradingBroker::new("broker_trim", "acct_trim")?.with_live_mode(true, true);
+    let agent = TradingAgent::new("agent_trim", "tenant_a", "acct_trim")?.with_live_allowed(true);
+
+    let aapl_sym = TradingSymbol::new("aapl")?;
+    let aapl_order = TradingOrder::new(
+        "ord_aapl",
+        "acct_trim",
+        "strat_trim",
+        "broker_trim",
+        "aapl",
+        true,
+        100_000,
+        10,
+        10,
+    )?;
+    assert!(engine
+        .authorize_submit_order(
+            &agent,
+            &aapl_order,
+            &account,
+            &strategy,
+            &broker,
+            &aapl_sym,
+            true,
+        )?
+        .is_allowed());
+
+    let gme_sym = TradingSymbol::new("gme")?;
+    let gme_order = TradingOrder::new(
+        "ord_gme",
+        "acct_trim",
+        "strat_trim",
+        "broker_trim",
+        "gme",
+        true,
+        100_000,
+        10,
+        10,
+    )?;
+    let denied = engine.authorize_submit_order(
+        &agent, &gme_order, &account, &strategy, &broker, &gme_sym, true,
+    )?;
+    assert!(denied.is_denied_by_builtin());
+    assert!(denied
+        .matched_forbids
+        .contains(&BUILTIN_TRADING_SYMBOL_DENYLIST_ID.to_owned()));
+    Ok(())
+}

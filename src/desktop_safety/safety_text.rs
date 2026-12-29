@@ -5,15 +5,9 @@
 //! multilingual irreversible-action risk matching, and fast-path field-name
 //! safety checks.
 
+use super::cached_regex;
 use regex::Regex;
 use std::sync::OnceLock;
-
-fn cached_regex(
-    cell: &'static OnceLock<Option<Regex>>,
-    pattern: &'static str,
-) -> Option<&'static Regex> {
-    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
-}
 
 /// Characters that execute as Return/Enter when typed into an application.
 pub const LINE_BREAK_CHARS: &[char] = &[

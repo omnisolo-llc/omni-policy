@@ -10,6 +10,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{build_uid, validate_non_empty, PolicyError};
 
+/// Maximum UTF-8 byte length permitted for a Cedar schema source (`1 MiB`).
+pub const MAX_SCHEMA_BYTES: usize = 1_048_576;
+
+/// Maximum number of top-level attributes permitted on a single entity.
+pub const MAX_ENTITY_ATTRS: usize = 256;
+
+/// Maximum number of direct parent UIDs permitted on a single entity.
+pub const MAX_ENTITY_PARENTS: usize = 256;
+
+/// Maximum cardinality permitted for a single `AttrValue::Set` or `AttrValue::Record`.
+pub const MAX_ATTR_COLLECTION_LEN: usize = 4_096;
+
+/// Maximum total nested value nodes permitted within a single attribute value tree.
+pub const MAX_ATTR_TOTAL_NODES: usize = 16_384;
+
 /// Bounded resource limits enforced at bundle compile time and request evaluation time.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EvaluationLimits {
@@ -54,6 +69,22 @@ impl EvaluationLimits {
         Ok(())
     }
 
+    /// Validates `schema_bytes` against [`MAX_SCHEMA_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::LimitExceeded`] when `schema_bytes > MAX_SCHEMA_BYTES`.
+    pub const fn check_schema_bytes(&self, schema_bytes: usize) -> Result<(), PolicyError> {
+        if schema_bytes > MAX_SCHEMA_BYTES {
+            return Err(PolicyError::LimitExceeded {
+                limit: "max_schema_bytes",
+                actual: schema_bytes,
+                max: MAX_SCHEMA_BYTES,
+            });
+        }
+        Ok(())
+    }
+
     /// Validates `policy_count` against [`Self::max_policy_count`].
     ///
     /// # Errors
@@ -86,11 +117,13 @@ impl EvaluationLimits {
         Ok(())
     }
 
-    /// Validates a context map against [`Self::max_context_attrs`] and [`Self::max_context_depth`].
+    /// Validates a context map against [`Self::max_context_attrs`], [`Self::max_context_depth`],
+    /// and structured `Set` / `Record` cardinality bounds.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyError::LimitExceeded`] if attribute count or nesting depth exceeds limits.
+    /// Returns [`PolicyError::LimitExceeded`] if attribute count, nesting depth, or collection
+    /// cardinality exceeds limits.
     pub fn check_context_map(
         &self,
         attrs: &BTreeMap<String, AttrValue>,
@@ -103,7 +136,66 @@ impl EvaluationLimits {
             });
         }
         for value in attrs.values() {
-            let depth = value.depth();
+            self.check_attr_value(value)?;
+        }
+        Ok(())
+    }
+
+    /// Validates entity attribute count, parent count, nesting depth, and `Set`/`Record`
+    /// cardinality bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::LimitExceeded`] if any entity attribute/parent count, depth, or
+    /// collection cardinality exceeds limits.
+    pub fn check_entity_limits(
+        &self,
+        attrs: &BTreeMap<String, AttrValue>,
+        parent_count: usize,
+    ) -> Result<(), PolicyError> {
+        if parent_count > MAX_ENTITY_PARENTS {
+            return Err(PolicyError::LimitExceeded {
+                limit: "max_entity_parents",
+                actual: parent_count,
+                max: MAX_ENTITY_PARENTS,
+            });
+        }
+        if attrs.len() > MAX_ENTITY_ATTRS {
+            return Err(PolicyError::LimitExceeded {
+                limit: "max_entity_attrs",
+                actual: attrs.len(),
+                max: MAX_ENTITY_ATTRS,
+            });
+        }
+        self.check_attr_depths(attrs)
+    }
+
+    /// Validates attribute nesting depth and collection cardinality on an entity against
+    /// [`Self::max_context_depth`] and [`MAX_ATTR_COLLECTION_LEN`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::LimitExceeded`] if any attribute value exceeds depth or cardinality limits.
+    pub fn check_attr_depths(
+        &self,
+        attrs: &BTreeMap<String, AttrValue>,
+    ) -> Result<(), PolicyError> {
+        for value in attrs.values() {
+            self.check_attr_value(value)?;
+        }
+        Ok(())
+    }
+
+    /// Iteratively validates nesting depth, single-collection cardinality, and total node count
+    /// of `value` without recursion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PolicyError::LimitExceeded`] if any structural bound is exceeded.
+    pub fn check_attr_value(&self, value: &AttrValue) -> Result<(), PolicyError> {
+        let mut total_nodes = 0usize;
+        let mut stack: Vec<(&AttrValue, usize)> = vec![(value, 1)];
+        while let Some((node, depth)) = stack.pop() {
             if depth > self.max_context_depth {
                 return Err(PolicyError::LimitExceeded {
                     limit: "max_context_depth",
@@ -111,27 +203,45 @@ impl EvaluationLimits {
                     max: self.max_context_depth,
                 });
             }
-        }
-        Ok(())
-    }
-
-    /// Validates attribute nesting depth on an entity against [`Self::max_context_depth`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PolicyError::LimitExceeded`] if any attribute value exceeds [`Self::max_context_depth`].
-    pub fn check_attr_depths(
-        &self,
-        attrs: &BTreeMap<String, AttrValue>,
-    ) -> Result<(), PolicyError> {
-        for value in attrs.values() {
-            let depth = value.depth();
-            if depth > self.max_context_depth {
+            total_nodes = total_nodes.saturating_add(1);
+            if total_nodes > MAX_ATTR_TOTAL_NODES {
                 return Err(PolicyError::LimitExceeded {
-                    limit: "max_context_depth",
-                    actual: depth,
-                    max: self.max_context_depth,
+                    limit: "max_attr_total_nodes",
+                    actual: total_nodes,
+                    max: MAX_ATTR_TOTAL_NODES,
                 });
+            }
+            match node {
+                AttrValue::Bool(_)
+                | AttrValue::Long(_)
+                | AttrValue::String(_)
+                | AttrValue::EntityRef { .. } => {}
+                AttrValue::Set(items) => {
+                    if items.len() > MAX_ATTR_COLLECTION_LEN {
+                        return Err(PolicyError::LimitExceeded {
+                            limit: "max_attr_collection_len",
+                            actual: items.len(),
+                            max: MAX_ATTR_COLLECTION_LEN,
+                        });
+                    }
+                    let next_depth = depth.saturating_add(1);
+                    for item in items {
+                        stack.push((item, next_depth));
+                    }
+                }
+                AttrValue::Record(map) => {
+                    if map.len() > MAX_ATTR_COLLECTION_LEN {
+                        return Err(PolicyError::LimitExceeded {
+                            limit: "max_attr_collection_len",
+                            actual: map.len(),
+                            max: MAX_ATTR_COLLECTION_LEN,
+                        });
+                    }
+                    let next_depth = depth.saturating_add(1);
+                    for v in map.values() {
+                        stack.push((v, next_depth));
+                    }
+                }
             }
         }
         Ok(())
@@ -176,14 +286,32 @@ impl AttrValue {
         Self::Set(items.into_iter().map(|s| Self::String(s.into())).collect())
     }
 
-    /// Returns the nesting depth of this attribute value (scalars have depth `1`).
+    /// Iteratively computes the nesting depth of this attribute value (scalars have depth `1`).
     #[must_use]
     pub fn depth(&self) -> usize {
-        match self {
-            Self::Bool(_) | Self::Long(_) | Self::String(_) | Self::EntityRef { .. } => 1,
-            Self::Set(items) => 1 + items.iter().map(Self::depth).max().unwrap_or(0),
-            Self::Record(map) => 1 + map.values().map(Self::depth).max().unwrap_or(0),
+        let mut max_depth = 0usize;
+        let mut stack: Vec<(&Self, usize)> = vec![(self, 1)];
+        while let Some((node, d)) = stack.pop() {
+            if d > max_depth {
+                max_depth = d;
+            }
+            match node {
+                Self::Bool(_) | Self::Long(_) | Self::String(_) | Self::EntityRef { .. } => {}
+                Self::Set(items) => {
+                    let next = d.saturating_add(1);
+                    for item in items {
+                        stack.push((item, next));
+                    }
+                }
+                Self::Record(map) => {
+                    let next = d.saturating_add(1);
+                    for v in map.values() {
+                        stack.push((v, next));
+                    }
+                }
+            }
         }
+        max_depth
     }
 
     /// Converts this attribute value into a Cedar [`RestrictedExpression`].

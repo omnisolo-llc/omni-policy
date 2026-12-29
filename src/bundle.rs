@@ -4,11 +4,13 @@
 //! Policy bundle construction, fail-closed schema validation, and SHA-256 pinning.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use cedar_policy::{Effect, Policy, PolicyId, PolicySet, Schema, ValidationMode, Validator};
+use cedar_policy::{Effect, PolicyId, PolicySet, Schema, ValidationMode, Validator};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::cache::BundleCache;
 use crate::error::{validate_non_empty, PolicyError};
 use crate::limits::EvaluationLimits;
 
@@ -122,6 +124,19 @@ impl PolicyBundle {
         self
     }
 
+    /// Computes the deterministic SHA-256 hex digest pinning this bundle (including baselines,
+    /// custom policies, schema, limits, and `fail_closed_on_eval_errors`).
+    #[must_use]
+    pub fn bundle_hash(&self) -> String {
+        compute_bundle_hash(
+            &self.baseline_forbids,
+            &self.custom_policies,
+            self.schema_src.as_deref(),
+            self.limits,
+            self.fail_closed_on_eval_errors,
+        )
+    }
+
     /// Compiles and strictly validates this bundle into a pinned [`CompiledBundle`].
     ///
     /// # Errors
@@ -136,6 +151,20 @@ impl PolicyBundle {
             self.limits,
             self.fail_closed_on_eval_errors,
         )
+    }
+
+    /// Compiles this bundle through a content-addressed [`BundleCache`], reusing an existing
+    /// compiled bundle when its deterministic SHA-256 `bundle_hash` matches.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on policy byte/count limits, parse errors, non-`forbid` baselines, reserved
+    /// policy ID collisions, schema parse errors, or strict schema validation failures.
+    pub fn compile_cached(
+        &self,
+        cache: &dyn BundleCache,
+    ) -> Result<Arc<CompiledBundle>, PolicyError> {
+        crate::cache::compile_with_cache(self, cache)
     }
 }
 
@@ -165,7 +194,14 @@ impl CompiledBundle {
         limits: EvaluationLimits,
         fail_closed_on_eval_errors: bool,
     ) -> Result<Self, PolicyError> {
-        limits.check_policy_bytes(custom_policies.len())?;
+        let mut total_policy_bytes = custom_policies.len();
+        for baseline in baseline_forbids {
+            total_policy_bytes = total_policy_bytes.saturating_add(baseline.source.len());
+        }
+        limits.check_policy_bytes(total_policy_bytes)?;
+        if let Some(schema) = schema_src {
+            limits.check_schema_bytes(schema.len())?;
+        }
 
         let custom_set =
             PolicySet::from_str_with_depth_limit(custom_policies, POLICY_PARSE_DEPTH_LIMIT)
@@ -199,11 +235,32 @@ impl CompiledBundle {
                 });
             }
 
-            let parsed = Policy::parse(Some(PolicyId::new(&baseline.id)), &baseline.source)
-                .map_err(|err| PolicyError::InvalidBaselinePolicy {
+            let parsed_set =
+                PolicySet::from_str_with_depth_limit(&baseline.source, POLICY_PARSE_DEPTH_LIMIT)
+                    .map_err(|err| PolicyError::InvalidBaselinePolicy {
+                        id: baseline.id.clone(),
+                        reason: err.to_string(),
+                    })?;
+            if parsed_set.templates().next().is_some() {
+                return Err(PolicyError::InvalidBaselinePolicy {
                     id: baseline.id.clone(),
-                    reason: err.to_string(),
-                })?;
+                    reason: "baseline policy templates are not supported".to_owned(),
+                });
+            }
+            let mut policies = parsed_set.policies();
+            let Some(first) = policies.next() else {
+                return Err(PolicyError::InvalidBaselinePolicy {
+                    id: baseline.id.clone(),
+                    reason: "baseline policy source must contain exactly one policy".to_owned(),
+                });
+            };
+            if policies.next().is_some() {
+                return Err(PolicyError::InvalidBaselinePolicy {
+                    id: baseline.id.clone(),
+                    reason: "baseline policy source must contain exactly one policy".to_owned(),
+                });
+            }
+            let parsed = first.new_id(PolicyId::new(&baseline.id));
 
             if parsed.effect() != Effect::Forbid {
                 return Err(PolicyError::InvalidBaselinePolicy {
@@ -255,7 +312,13 @@ impl CompiledBundle {
             None => None,
         };
 
-        let bundle_hash = compute_bundle_hash(baseline_forbids, custom_policies, schema_src);
+        let bundle_hash = compute_bundle_hash(
+            baseline_forbids,
+            custom_policies,
+            schema_src,
+            limits,
+            fail_closed_on_eval_errors,
+        );
 
         Ok(Self {
             policy_set: combined,
@@ -320,10 +383,19 @@ impl CompiledBundle {
 
 /// Parses a Cedar schema in either human-readable `.cedarschema` or JSON syntax.
 ///
+/// Built-in domain pack schemas are served from a process-local `OnceLock` cache.
+///
 /// # Errors
 ///
 /// Returns [`PolicyError::SchemaParse`] on empty or invalid schema syntax.
 pub fn parse_schema(schema_src: &str) -> Result<Schema, PolicyError> {
+    if let Some(cached) = crate::cache::cached_builtin_schema(schema_src) {
+        return Ok(cached);
+    }
+    parse_schema_uncached(schema_src)
+}
+
+pub(crate) fn parse_schema_uncached(schema_src: &str) -> Result<Schema, PolicyError> {
     let trimmed = schema_src.trim();
     if trimmed.is_empty() {
         return Err(PolicyError::SchemaParse(
@@ -343,9 +415,11 @@ fn compute_bundle_hash(
     baseline_forbids: &[BaselinePolicy],
     custom_policies: &str,
     schema_src: Option<&str>,
+    limits: EvaluationLimits,
+    fail_closed_on_eval_errors: bool,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"omni-policy-bundle-v1\0");
+    hasher.update(b"omni-policy-bundle-v2\0");
 
     let mut sorted_baselines: Vec<(&str, &str)> = baseline_forbids
         .iter()
@@ -369,6 +443,13 @@ fn compute_bundle_hash(
             hasher.update([0u8]);
         }
     }
+
+    hasher.update([u8::from(fail_closed_on_eval_errors)]);
+    hash_u64(&mut hasher, limits.max_policy_bytes as u64);
+    hash_u64(&mut hasher, limits.max_policy_count as u64);
+    hash_u64(&mut hasher, limits.max_entities as u64);
+    hash_u64(&mut hasher, limits.max_context_attrs as u64);
+    hash_u64(&mut hasher, limits.max_context_depth as u64);
 
     hex::encode(hasher.finalize())
 }
