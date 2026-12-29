@@ -80,6 +80,7 @@ impl AgentPrincipal {
 
     pub(crate) fn to_entity_spec(&self) -> Result<EntitySpec, PolicyError> {
         EntitySpec::new("Agent::Agent", &self.id)?
+            .with_parent("Agent::Workspace", &self.workspace_id)?
             .with_attr("id", self.id.clone())?
             .with_attr("tenant_id", self.tenant_id.clone())?
             .with_attr("workspace_id", self.workspace_id.clone())?
@@ -152,7 +153,8 @@ impl AgentWorkspace {
         };
         for denied in &self.denied_paths {
             let Some(d_norm) = normalize_lexical_path(denied) else {
-                continue;
+                // Fail closed if any configured deny rule is malformed (e.g. contains `..` or NUL).
+                return true;
             };
             if d_norm == "/" {
                 if normalized.starts_with('/') {
@@ -234,6 +236,7 @@ impl AgentTool {
 
     pub(crate) fn to_entity_spec(&self) -> Result<EntitySpec, PolicyError> {
         EntitySpec::new("Agent::Tool", &self.id)?
+            .with_parent("Agent::Workspace", &self.workspace_id)?
             .with_attr("id", self.id.clone())?
             .with_attr("tenant_id", self.tenant_id.clone())?
             .with_attr("workspace_id", self.workspace_id.clone())?
@@ -282,6 +285,7 @@ impl AgentSession {
 
     pub(crate) fn to_entity_spec(&self) -> Result<EntitySpec, PolicyError> {
         EntitySpec::new("Agent::Session", &self.id)?
+            .with_parent("Agent::Workspace", &self.workspace_id)?
             .with_attr("id", self.id.clone())?
             .with_attr("tenant_id", self.tenant_id.clone())?
             .with_attr("workspace_id", self.workspace_id.clone())?
@@ -345,6 +349,7 @@ impl AgentSecret {
 
     pub(crate) fn to_entity_spec(&self) -> Result<EntitySpec, PolicyError> {
         EntitySpec::new("Agent::Secret", &self.id)?
+            .with_parent("Agent::Workspace", &self.workspace_id)?
             .with_attr("id", self.id.clone())?
             .with_attr("tenant_id", self.tenant_id.clone())?
             .with_attr("workspace_id", self.workspace_id.clone())?

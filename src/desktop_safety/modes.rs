@@ -5,19 +5,13 @@
 //! rules, capability checks, and Guide-mode unconditional mutation & password-overlay
 //! refusal.
 
+use super::cached_regex;
 use super::safety_text::readings;
 use super::safety_types::ScreenRect;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use thiserror::Error;
-
-fn cached_regex(
-    cell: &'static OnceLock<Option<Regex>>,
-    pattern: &'static str,
-) -> Option<&'static Regex> {
-    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
-}
 
 /// Host-side execution mode controlling how (and whether) an agent may interact
 /// with the desktop environment.

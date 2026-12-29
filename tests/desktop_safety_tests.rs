@@ -1989,3 +1989,87 @@ fn regression_ansi_c_shell_bypasses_invalid_thresholds_ordered_hard_deny_icon_sp
 
     Ok(())
 }
+
+#[test]
+fn app_notes_rejects_symlinks_oversized_files_and_unsupported_versions() -> TestResult {
+    let dir = TempDir::new("app-notes-hardening")?;
+    let store = AppNotesStore::in_data_dir(dir.path());
+
+    // 1. Unsupported version field fails closed.
+    std::fs::write(
+        store.path(),
+        r#"{"version": 99, "apps": {"Mail": ["Prefer plain text"]}}"#,
+    )?;
+    assert!(matches!(
+        store.list_all(),
+        Err(AppNotesError::Storage { .. })
+    ));
+    assert!(store.for_active_target(Some("Mail")).is_none());
+
+    // 2. Oversized file (> 1 MiB) fails closed.
+    let huge = format!(
+        "{{\"version\":1,\"apps\":{{\"Mail\":[\"{}\"]}}}}",
+        "a".repeat(1_100_000)
+    );
+    std::fs::write(store.path(), huge)?;
+    assert!(matches!(
+        store.list_all(),
+        Err(AppNotesError::Storage { .. })
+    ));
+    std::fs::remove_file(store.path())?;
+
+    // 3. Symlinked notes file, lock file, and parent directory are rejected without chmodding targets.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let victim_dir = TempDir::new("app-notes-symlink-victim")?;
+        let victim_file = victim_dir.path().join("victim.json");
+        std::fs::write(&victim_file, r#"{"version":1,"apps":{"Mail":["victim"]}}"#)?;
+        std::fs::set_permissions(&victim_file, std::fs::Permissions::from_mode(0o644))?;
+
+        // Symlinked notes file rejected on read & clear.
+        symlink(&victim_file, store.path())?;
+        assert!(matches!(
+            store.list_all(),
+            Err(AppNotesError::Storage { .. })
+        ));
+        assert!(matches!(
+            store.clear_all(),
+            Err(AppNotesError::Storage { .. })
+        ));
+        std::fs::remove_file(store.path())?;
+
+        // Symlinked lock file rejected without chmodding victim_file.
+        let lock_path = dir.path().join("app-notes.json.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        symlink(&victim_file, &lock_path)?;
+        assert!(matches!(
+            store.add("Mail", "Should fail"),
+            Err(AppNotesError::Storage { .. })
+        ));
+        let victim_mode = std::fs::metadata(&victim_file)?.permissions().mode() & 0o777;
+        assert_eq!(
+            victim_mode, 0o644,
+            "symlink target permissions must not be modified"
+        );
+        std::fs::remove_file(&lock_path)?;
+
+        // Symlinked parent directory rejected without chmodding victim_dir.
+        std::fs::set_permissions(victim_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        let link_parent = dir.path().join("linked-parent");
+        symlink(victim_dir.path(), &link_parent)?;
+        let linked_store = AppNotesStore::in_data_dir(&link_parent);
+        assert!(matches!(
+            linked_store.add("Mail", "Should fail on symlink parent"),
+            Err(AppNotesError::Storage { .. })
+        ));
+        let victim_dir_mode = std::fs::metadata(victim_dir.path())?.permissions().mode() & 0o777;
+        assert_eq!(
+            victim_dir_mode, 0o755,
+            "symlinked parent directory target must never be chmodded"
+        );
+    }
+
+    Ok(())
+}

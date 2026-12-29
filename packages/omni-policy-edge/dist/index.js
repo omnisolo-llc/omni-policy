@@ -22,6 +22,17 @@ function readNodeWasmBytes() {
         return null;
     }
 }
+function callWasm(fn) {
+    try {
+        return fn();
+    }
+    catch (err) {
+        if (err instanceof WebAssembly.RuntimeError) {
+            initialized = false;
+        }
+        throw err;
+    }
+}
 /**
  * Synchronously initializes the WASM module from a compiled `WebAssembly.Module`
  * or raw bytes (recommended for Cloudflare Workers static `.wasm` imports).
@@ -77,6 +88,16 @@ function ensureInitializedSync() {
 function parseSafeJson(raw) {
     return JSON.parse(raw, (key, value) => (FORBIDDEN_PROTO_KEYS.has(key) ? undefined : value));
 }
+function assertUtf8ByteLimit(text, label) {
+    if (text.length > MAX_WASM_INPUT_BYTES) {
+        throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
+    }
+    // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes; only encode when near the cap.
+    if (text.length * 3 > MAX_WASM_INPUT_BYTES &&
+        UTF8_ENCODER.encode(text).byteLength > MAX_WASM_INPUT_BYTES) {
+        throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
+    }
+}
 function serializeBoundedInput(value, label, expectArray = false) {
     if (value === undefined || value === null) {
         throw new TypeError(`${label} must be a non-null JSON object or string`);
@@ -100,87 +121,77 @@ function serializeBoundedInput(value, label, expectArray = false) {
     if (typeof serialized !== 'string') {
         throw new TypeError(`${label} must serialize to a JSON string`);
     }
-    if (serialized.length > MAX_WASM_INPUT_BYTES) {
-        throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-    }
-    if (UTF8_ENCODER.encode(serialized).byteLength > MAX_WASM_INPUT_BYTES) {
-        throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-    }
+    assertUtf8ByteLimit(serialized, label);
     return serialized;
 }
 function assertBoundedString(value, label) {
     if (typeof value !== 'string') {
         throw new TypeError(`${label} must be a string`);
     }
-    if (value.length > MAX_WASM_INPUT_BYTES) {
-        throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-    }
-    if (UTF8_ENCODER.encode(value).byteLength > MAX_WASM_INPUT_BYTES) {
-        throw new RangeError(`${label} exceeds maximum size of ${MAX_WASM_INPUT_BYTES} bytes`);
-    }
+    assertUtf8ByteLimit(value, label);
     return value;
 }
 export function validatePolicies(bundle) {
     ensureInitializedSync();
     const bundleStr = serializeBoundedInput(bundle, 'bundle');
-    return parseSafeJson(wasmValidatePolicies(bundleStr));
+    return parseSafeJson(callWasm(() => wasmValidatePolicies(bundleStr)));
 }
 export function evaluate(bundle, request) {
     ensureInitializedSync();
     const bundleStr = serializeBoundedInput(bundle, 'bundle');
     const reqStr = serializeBoundedInput(request, 'request');
-    return parseSafeJson(wasmEvaluate(bundleStr, reqStr));
+    return parseSafeJson(callWasm(() => wasmEvaluate(bundleStr, reqStr)));
 }
 export function isAuthorized(bundle, request) {
     ensureInitializedSync();
     const bundleStr = serializeBoundedInput(bundle, 'bundle');
     const reqStr = serializeBoundedInput(request, 'request');
-    return parseSafeJson(wasmIsAuthorized(bundleStr, reqStr));
+    return parseSafeJson(callWasm(() => wasmIsAuthorized(bundleStr, reqStr)));
 }
 export function evaluateBatch(bundle, requests) {
     ensureInitializedSync();
     const bundleStr = serializeBoundedInput(bundle, 'bundle');
     const reqsStr = serializeBoundedInput(requests, 'requests', true);
-    return parseSafeJson(wasmEvaluateBatch(bundleStr, reqsStr));
+    return parseSafeJson(callWasm(() => wasmEvaluateBatch(bundleStr, reqsStr)));
 }
 export function evaluateWithShadow(bundle, shadowCustomPolicies, request) {
     ensureInitializedSync();
     const bundleStr = serializeBoundedInput(bundle, 'bundle');
     const shadowStr = assertBoundedString(shadowCustomPolicies, 'shadowCustomPolicies');
     const reqStr = serializeBoundedInput(request, 'request');
-    return parseSafeJson(wasmEvaluateWithShadow(bundleStr, shadowStr, reqStr));
+    return parseSafeJson(callWasm(() => wasmEvaluateWithShadow(bundleStr, shadowStr, reqStr)));
 }
 export class EdgePolicyEngine {
     raw;
     constructor(bundle) {
         ensureInitializedSync();
         const bundleStr = serializeBoundedInput(bundle, 'bundle');
-        this.raw = new RawWasmPolicyEngine(bundleStr);
+        this.raw = callWasm(() => new RawWasmPolicyEngine(bundleStr));
     }
     bundleHash() {
-        return this.raw.bundleHash();
+        return callWasm(() => this.raw.bundleHash());
     }
     reloadCustomPolicies(customPolicies) {
         const policyStr = assertBoundedString(customPolicies, 'customPolicies');
-        return parseSafeJson(this.raw.reloadCustomPolicies(policyStr));
+        return parseSafeJson(callWasm(() => this.raw.reloadCustomPolicies(policyStr)));
     }
     evaluate(request) {
         const reqStr = serializeBoundedInput(request, 'request');
-        return parseSafeJson(this.raw.evaluate(reqStr));
+        return parseSafeJson(callWasm(() => this.raw.evaluate(reqStr)));
     }
     isAuthorized(request) {
         return this.evaluate(request);
     }
     evaluateBatch(requests) {
         const reqsStr = serializeBoundedInput(requests, 'requests', true);
-        return parseSafeJson(this.raw.evaluateBatch(reqsStr));
+        return parseSafeJson(callWasm(() => this.raw.evaluateBatch(reqsStr)));
     }
     evaluateWithShadow(shadowCustomPolicies, request) {
         const shadowStr = assertBoundedString(shadowCustomPolicies, 'shadowCustomPolicies');
         const reqStr = serializeBoundedInput(request, 'request');
-        return parseSafeJson(this.raw.evaluateWithShadow(shadowStr, reqStr));
+        return parseSafeJson(callWasm(() => this.raw.evaluateWithShadow(shadowStr, reqStr)));
     }
     free() {
-        this.raw.free();
+        callWasm(() => this.raw.free());
     }
 }

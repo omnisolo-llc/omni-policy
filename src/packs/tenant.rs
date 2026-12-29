@@ -552,7 +552,7 @@ impl TenantPolicyEngine {
         if let Some(ref org_id) = principal.org_id {
             principal_spec = principal_spec.with_attr("org_id", org_id.clone())?;
             if self.uses_builtin_schema {
-                let scoped_org_uid = format!("{}/{}", principal.app_id, org_id);
+                let scoped_org_uid = scoped_org_uid(&principal.app_id, org_id);
                 let p_org = EntitySpec::new(&principal.org_type, &scoped_org_uid)?
                     .with_attr("id", org_id.clone())?
                     .with_attr("app_id", principal.app_id.clone())?
@@ -580,7 +580,7 @@ impl TenantPolicyEngine {
         if let Some(ref org_id) = resource.org_id {
             resource_spec = resource_spec.with_attr("org_id", org_id.clone())?;
             if self.uses_builtin_schema {
-                let scoped_org_uid = format!("{}/{}", resource.app_id, org_id);
+                let scoped_org_uid = scoped_org_uid(&resource.app_id, org_id);
                 let r_org = EntitySpec::new(&resource.org_type, &scoped_org_uid)?
                     .with_attr("id", org_id.clone())?
                     .with_attr("app_id", resource.app_id.clone())?
@@ -606,6 +606,26 @@ impl TenantPolicyEngine {
         }
         Ok(req)
     }
+}
+
+fn escape_uid_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '/' => out.push_str("%2F"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn scoped_org_uid(app_id: &str, org_id: &str) -> String {
+    format!(
+        "{}/{}",
+        escape_uid_component(app_id),
+        escape_uid_component(org_id)
+    )
 }
 
 fn validate_custom_attr_key(key: &str) -> Result<(), PolicyError> {

@@ -14,6 +14,7 @@ use std::sync::RwLock;
 use cedar_policy::{Authorizer, Context, Decision, Effect, Entities, Entity, EntityUid, Request};
 
 use crate::bundle::{BaselinePolicy, CompiledBundle, PolicyBundle, REQUIRE_APPROVAL_ANNOTATION};
+use crate::cache::BundleCache;
 use crate::decision::{DecisionEffect, PolicyDecision, ShadowDiff};
 use crate::error::{build_uid, validate_entity_type_name, validate_non_empty, PolicyError};
 use crate::limits::{AttrValue, EvaluationLimits};
@@ -84,7 +85,7 @@ impl EntitySpec {
         &self,
         limits: &EvaluationLimits,
     ) -> Result<(EntityUid, Entity), PolicyError> {
-        limits.check_attr_depths(&self.attrs)?;
+        limits.check_entity_limits(&self.attrs, self.parents.len())?;
         let uid = build_uid(&self.entity_type, &self.id)?;
 
         let mut parents = HashSet::with_capacity(self.parents.len());
@@ -234,9 +235,26 @@ impl PolicyEngine {
         Ok(Self::from_compiled(compiled))
     }
 
+    /// Compiles `bundle` through `cache` (reusing a previously compiled bundle on hash hit)
+    /// and initializes a new [`PolicyEngine`].
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on any policy syntax, limit, reserved-ID, or schema validation error.
+    pub fn new_cached(bundle: &PolicyBundle, cache: &dyn BundleCache) -> Result<Self, PolicyError> {
+        let compiled = bundle.compile_cached(cache)?;
+        Ok(Self::from_shared_compiled(compiled))
+    }
+
     /// Constructs a [`PolicyEngine`] from an already-validated [`CompiledBundle`].
     #[must_use]
     pub fn from_compiled(compiled: CompiledBundle) -> Self {
+        Self::from_shared_compiled(Arc::new(compiled))
+    }
+
+    /// Constructs a [`PolicyEngine`] from a shared `Arc<CompiledBundle>` (e.g. from a [`BundleCache`]).
+    #[must_use]
+    pub fn from_shared_compiled(compiled: Arc<CompiledBundle>) -> Self {
         let baseline_forbids = compiled.baseline_forbids().to_vec();
         let schema_src = compiled.schema_src().map(ToOwned::to_owned);
         let limits = compiled.limits();
@@ -249,9 +267,9 @@ impl PolicyEngine {
             limits,
             fail_closed_on_eval_errors,
             #[cfg(feature = "native")]
-            active: ArcSwap::from_pointee(compiled),
+            active: ArcSwap::from(compiled),
             #[cfg(not(feature = "native"))]
-            active: RwLock::new(Arc::new(compiled)),
+            active: RwLock::new(compiled),
         }
     }
 

@@ -88,7 +88,8 @@ impl TradingAccount {
         self.has_allowlist = true;
         self.allowed_symbols = symbols
             .into_iter()
-            .map(|s| s.into().to_ascii_uppercase())
+            .map(|s| s.into().trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
             .collect();
         self
     }
@@ -101,7 +102,8 @@ impl TradingAccount {
     {
         self.denied_symbols = symbols
             .into_iter()
-            .map(|s| s.into().to_ascii_uppercase())
+            .map(|s| s.into().trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
             .collect();
         self
     }

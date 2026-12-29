@@ -353,3 +353,156 @@ fn enforces_bounded_dos_limits_and_fail_closed_validation() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn bundle_limits_hash_pinning_iterative_depth_and_compiled_cache() -> TestResult {
+    use omni_policy::{
+        BundleCache, CompiledBundleCache, MAX_ATTR_COLLECTION_LEN, MAX_ENTITY_ATTRS,
+        MAX_ENTITY_PARENTS, MAX_SCHEMA_BYTES,
+    };
+    use std::sync::Arc;
+
+    // 1. Baseline bytes count toward max_policy_bytes and baseline AST depth is enforced.
+    let tight_bytes = EvaluationLimits {
+        max_policy_bytes: 50,
+        ..EvaluationLimits::default()
+    };
+    assert!(matches!(
+        PolicyBundle::new("permit(principal, action, resource);")
+            .with_baseline_forbid(
+                format!("{RESERVED_BUILTIN_ID_PREFIX}wide"),
+                "forbid(principal, action, resource) when { principal.id == \"blocked\" };",
+            )?
+            .with_limits(tight_bytes)
+            .compile(),
+        Err(PolicyError::LimitExceeded {
+            limit: "max_policy_bytes",
+            ..
+        })
+    ));
+
+    let deep_parens_open = "(".repeat(96);
+    let deep_parens_close = ")".repeat(96);
+    let deep_baseline = format!(
+        "forbid(principal, action, resource) when {{ {deep_parens_open}true{deep_parens_close} }};"
+    );
+    assert!(matches!(
+        PolicyBundle::new("permit(principal, action, resource);")
+            .with_baseline_forbid(format!("{RESERVED_BUILTIN_ID_PREFIX}deep"), deep_baseline)?
+            .compile(),
+        Err(PolicyError::InvalidBaselinePolicy { .. })
+    ));
+
+    // 2. Oversized schema_src fails closed against MAX_SCHEMA_BYTES.
+    let huge_schema = " ".repeat(MAX_SCHEMA_BYTES + 1);
+    assert!(matches!(
+        PolicyBundle::new("permit(principal, action, resource);")
+            .with_schema(huge_schema)
+            .compile(),
+        Err(PolicyError::LimitExceeded {
+            limit: "max_schema_bytes",
+            ..
+        })
+    ));
+
+    // 3. Iterative AttrValue::depth() handles very deep nesting without stack overflow.
+    let mut deep_val = AttrValue::Bool(true);
+    for _ in 0..2_000 {
+        deep_val = AttrValue::Set(vec![deep_val]);
+    }
+    assert_eq!(deep_val.depth(), 2_001);
+    assert!(matches!(
+        EvaluationLimits::default().check_attr_value(&deep_val),
+        Err(PolicyError::LimitExceeded {
+            limit: "max_context_depth",
+            ..
+        })
+    ));
+
+    // 4. Entity attr count, parent count, and Set/Record collection cardinality are bounded.
+    let engine = PolicyEngine::new(PolicyBundle::new("permit(principal, action, resource);"))?;
+    let mut too_many_attrs = EntitySpec::new("User", "u1")?;
+    for i in 0..=MAX_ENTITY_ATTRS {
+        too_many_attrs = too_many_attrs.with_attr(format!("k{i}"), i as i64)?;
+    }
+    assert!(matches!(
+        engine.evaluate(&PolicyRequest::new(
+            too_many_attrs,
+            ActionSpec::new("read")?,
+            EntitySpec::new("Doc", "d1")?,
+        )),
+        Err(PolicyError::LimitExceeded {
+            limit: "max_entity_attrs",
+            ..
+        })
+    ));
+
+    let mut too_many_parents = EntitySpec::new("User", "u2")?;
+    for i in 0..=MAX_ENTITY_PARENTS {
+        too_many_parents = too_many_parents.with_parent("Group", format!("g{i}"))?;
+    }
+    assert!(matches!(
+        engine.evaluate(&PolicyRequest::new(
+            too_many_parents,
+            ActionSpec::new("read")?,
+            EntitySpec::new("Doc", "d1")?,
+        )),
+        Err(PolicyError::LimitExceeded {
+            limit: "max_entity_parents",
+            ..
+        })
+    ));
+
+    let huge_set = AttrValue::Set(vec![AttrValue::Long(1); MAX_ATTR_COLLECTION_LEN + 1]);
+    let req_huge_set = PolicyRequest::new(
+        EntitySpec::new("User", "u3")?,
+        ActionSpec::new("read")?,
+        EntitySpec::new("Doc", "d1")?,
+    )
+    .with_context("items", huge_set)?;
+    assert!(matches!(
+        engine.evaluate(&req_huge_set),
+        Err(PolicyError::LimitExceeded {
+            limit: "max_attr_collection_len",
+            ..
+        })
+    ));
+
+    // 5. bundle_hash pins fail_closed_on_eval_errors and EvaluationLimits.
+    let b_default = PolicyBundle::new("permit(principal, action, resource);");
+    let b_fail_open = b_default.clone().with_fail_closed_on_eval_errors(false);
+    let b_custom_limits = b_default.clone().with_limits(EvaluationLimits {
+        max_context_attrs: 12,
+        ..EvaluationLimits::default()
+    });
+    assert_ne!(b_default.bundle_hash(), b_fail_open.bundle_hash());
+    assert_ne!(b_default.bundle_hash(), b_custom_limits.bundle_hash());
+    assert_eq!(b_default.bundle_hash(), b_default.compile()?.bundle_hash());
+
+    // 6. Content-addressed CompiledBundleCache shares Arc<CompiledBundle> on hash hit & evicts LRU.
+    let cache = CompiledBundleCache::new(2);
+    let c1 = b_default.compile_cached(&cache)?;
+    let c1_hit = cache.get_or_compile(&b_default)?;
+    assert!(Arc::ptr_eq(&c1, &c1_hit));
+    assert_eq!(cache.len(), 1);
+
+    let c2 = b_fail_open.compile_cached(&cache)?;
+    assert!(!Arc::ptr_eq(&c1, &c2));
+    assert_eq!(cache.len(), 2);
+
+    // Touch c1 so c2 becomes LRU, then insert c3 -> c2 evicted, c1 & c3 retained.
+    assert!(cache.get(c1.bundle_hash()).is_some());
+    let c3 = b_custom_limits.compile_cached(&cache)?;
+    assert_eq!(cache.len(), 2);
+    assert!(cache.get(c2.bundle_hash()).is_none());
+    assert!(cache.get(c1.bundle_hash()).is_some());
+    assert!(cache.get(c3.bundle_hash()).is_some());
+
+    let cached_engine = PolicyEngine::new_cached(&b_default, &cache)?;
+    assert_eq!(cached_engine.bundle_hash(), c1.bundle_hash());
+    cache.invalidate(c1.bundle_hash());
+    assert!(cache.get(c1.bundle_hash()).is_none());
+    cache.clear();
+    assert!(cache.is_empty());
+    Ok(())
+}

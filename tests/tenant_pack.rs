@@ -212,3 +212,22 @@ action "read" appliesTo {
     assert!(decision.is_denied_by_builtin());
     Ok(())
 }
+
+#[test]
+fn tenant_org_uid_escapes_slashes_without_app_org_collision() -> TestResult {
+    // Even with a wildcard permit, ("a/b", "c") and ("a", "b/c") MUST NOT collide on
+    // Tenant::Org UID (`a%2Fb/c` vs `a/b%2Fc`) or produce duplicate-entity conflicts.
+    let engine = TenantPolicyEngine::new(
+        r#"permit(principal, action == Tenant::Action::"Read", resource);"#,
+        TenantPolicyConfig::default(),
+    )?;
+    let p = TenantPrincipal::new("user_1", "a/b")?.with_org_id("c")?;
+    let r = TenantResource::new("doc_1", "a")?.with_org_id("b/c")?;
+    let cross = engine.authorize(&p, TenantAction::Read, &r, BTreeMap::new())?;
+    assert!(cross.is_denied_by_builtin());
+
+    let same_r = TenantResource::new("doc_2", "a/b")?.with_org_id("c")?;
+    let same = engine.authorize(&p, TenantAction::Read, &same_r, BTreeMap::new())?;
+    assert!(same.is_allowed());
+    Ok(())
+}

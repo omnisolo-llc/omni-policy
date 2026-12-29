@@ -48,23 +48,51 @@ function addRemapEntries(entries, rawPath, targetAlias) {
   }
 }
 
+function getRustcSysroot() {
+  try {
+    return execFileSync('rustc', ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function addDynamicMountRoot(entries, candidate) {
+  if (!candidate || typeof candidate !== 'string') return;
+  for (const p of [path.resolve(candidate), existsSync(candidate) ? realpathSync(candidate) : '']) {
+    if (!p) continue;
+    const match = /^(\/mnt\/[^/]+)/.exec(p);
+    if (match) {
+      addRemapEntries(entries, match[1], '/vol');
+    }
+  }
+}
+
 function buildRemapRustFlags(existingFlags) {
   const entries = new Map();
   const homeDir = process.env.HOME || os.homedir();
   const cargoHome = process.env.CARGO_HOME || path.join(homeDir, '.cargo');
   const rustupHome = process.env.RUSTUP_HOME || path.join(homeDir, '.rustup');
-  const tankRoot = ['', 'mnt', 'tank'].join('/');
+  const sysroot = getRustcSysroot();
 
-  // Add broader roots first and more specific roots later so rustc matches specific paths cleanly.
+  for (const candidate of [homeDir, cargoHome, rustupHome, sysroot, TARGET_DIR, REPO_ROOT]) {
+    try {
+      addDynamicMountRoot(entries, candidate);
+    } catch {
+      // Ignore unresolvable paths.
+    }
+  }
+
+  // Sort shortest-first so rustc's last-match-wins --remap-path-prefix semantics
+  // always apply the most specific prefix cleanly.
   addRemapEntries(entries, homeDir, '/user');
-  addRemapEntries(entries, tankRoot, '/tank');
   addRemapEntries(entries, cargoHome, '/cargo');
   addRemapEntries(entries, rustupHome, '/rustup');
+  addRemapEntries(entries, sysroot, '/rustup');
   addRemapEntries(entries, TARGET_DIR, '/target');
   addRemapEntries(entries, REPO_ROOT, '/workspace');
 
   const remapArgs = Array.from(entries.entries())
-    .sort((a, b) => b[0].length - a[0].length)
+    .sort((a, b) => a[0].length - b[0].length)
     .map(([from, to]) => `--remap-path-prefix=${from}=${to}`);
 
   const base = typeof existingFlags === 'string' ? existingFlags.trim() : '';
@@ -128,14 +156,18 @@ if (existsSync(path.join(REPO_ROOT, 'Cargo.lock'))) {
 }
 
 const rustFlags = buildRemapRustFlags(process.env.RUSTFLAGS);
+const cargoEnv = {
+  ...process.env,
+  CARGO_TARGET_DIR: TARGET_DIR,
+  RUSTFLAGS: rustFlags,
+};
+// Ensure Cargo does not silently ignore RUSTFLAGS when CARGO_ENCODED_RUSTFLAGS is inherited.
+delete cargoEnv.CARGO_ENCODED_RUSTFLAGS;
+
 execFileSync('cargo', cargoArgs, {
   cwd: REPO_ROOT,
   stdio: 'inherit',
-  env: {
-    ...process.env,
-    CARGO_TARGET_DIR: TARGET_DIR,
-    RUSTFLAGS: rustFlags,
-  },
+  env: cargoEnv,
 });
 
 if (!existsSync(WASM_PATH)) {
